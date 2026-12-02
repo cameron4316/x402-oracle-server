@@ -59,6 +59,10 @@ export const reliabilityCheck: Check = {
       await store.append(liveObs);
       await targetRegistry.enroll(target);
       obs = [liveObs];
+    } else if (!obs[obs.length - 1].error?.startsWith('refused:')) {
+      // It has history, but the monitor may have dropped it since (target-lifecycle.ts). Asking
+      // about it puts it back. No-op when it is still listed.
+      await targetRegistry.enroll(target);
     }
 
     const summary = summarize(obs, windowHours);

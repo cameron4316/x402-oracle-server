@@ -183,10 +183,22 @@ observation, not a synthetic estimate.
 That history is **tamper-evident**: each observation carries a hash that folds in the previous
 observation's hash, so changing, reordering, or dropping any past observation breaks every later
 hash (`src/checks/reliability/chain.ts`). Walk the log and check it with
-`node_modules/.bin/tsx scripts/verify-chain.ts`. This proves the history was not rewritten after it
-was recorded; it does not by itself prove a single server recorded the truth at the time (a second
-probe location and an on-chain anchor are planned). Chaining is on by default; `CHAIN_OBSERVATIONS=0`
-turns it off.
+`node_modules/.bin/tsx scripts/verify-chain.ts` (it reports every break it finds, not just the
+first; `--head` prints the current verified head).
+
+Be precise about what this does and does not show. On its own, a chain that checks out only proves
+the log is *internally* consistent — an attacker with write access could rewrite the whole log and
+recompute a fresh, equally consistent chain from genesis. What makes a rewrite detectable is an
+**externally held reference**: a signed digest of the head at a point in time
+(`scripts/chain-digest.ts`, a later change), so anyone can confirm the same seq still has the same
+hash. Even then, this proves only that the history was not rewritten *after* it was recorded; it
+does not prove a single server recorded the truth at the time. A second probe location and an
+on-chain anchor (both planned) are what strengthen that.
+
+Only the monitor's continuous observations are chained. A one-shot probe — a first-seen target
+scored live when someone pays to check it — is written to a separate `oneshot-observations.jsonl`
+and is deliberately not part of the chain, so the monitor stays the single writer of the chained
+log. Chaining is on by default; `CHAIN_OBSERVATIONS=0` turns it off.
 
 ---
 

@@ -7,7 +7,7 @@ import { CONFIG } from './config.js';
 import { loadStates, saveStates } from './checks/reliability/target-lifecycle.js';
 import { startMonitor } from './checks/reliability/monitor.js';
 import { pinnedDispatcher } from './checks/reliability/pinned-fetch.js';
-import { reliabilityStore, reliabilityTargetRegistry } from './checks/reliability/index.js';
+import { reliabilityMonitorStore, reliabilityTargetRegistry } from './checks/reliability/index.js';
 
 console.log(
   `[monitor] starting — ${CONFIG.monitorTargets.length} configured target(s) plus any enrolled ` +
@@ -26,7 +26,7 @@ console.log(`[monitor] tamper-evident chaining ${CONFIG.chainObservations ? 'on'
 startMonitor({
   targets: () => reliabilityTargetRegistry.list(),
   intervalSeconds: CONFIG.monitorIntervalSeconds,
-  store: reliabilityStore,
+  store: reliabilityMonitorStore,
   concurrency: CONFIG.monitorConcurrency,
   chainLogPath: CONFIG.chainObservations ? CONFIG.observationLog : null,
   lifecycle: {

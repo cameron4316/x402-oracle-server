@@ -77,3 +77,27 @@ export class JsonlObservationStore implements ObservationStore {
     return out;
   }
 }
+
+// The store the paid API uses. It READS the monitor's compounding history (which is what the
+// tamper-evident chain covers) PLUS the API's own one-shot probes, but it only ever WRITES to the
+// one-shot log. The monitor process is the single writer of the chained observation log: a second
+// process appending there would interleave unchained lines into the chain and read as tampering.
+// So a one-shot probe (a first-seen target, scored live at query time) is kept in its own file and
+// is deliberately not part of the chained history.
+export class ApiObservationStore implements ObservationStore {
+  constructor(
+    private readonly history: ObservationStore, // the monitor's chained log — read only, here
+    private readonly oneShot: ObservationStore, // the API's own one-shot probes — read and write
+  ) {}
+
+  /** One-shot probes go here, never into the monitor's chained log. */
+  append(obs: Observation): Promise<void> {
+    return this.oneShot.append(obs);
+  }
+
+  /** Merge both sources for scoring, oldest first, so a just-probed target is visible immediately. */
+  async readForTarget(target: string, sinceMs?: number): Promise<Observation[]> {
+    const [h, o] = await Promise.all([this.history.readForTarget(target, sinceMs), this.oneShot.readForTarget(target, sinceMs)]);
+    return [...h, ...o].sort((a, b) => a.at.localeCompare(b.at));
+  }
+}

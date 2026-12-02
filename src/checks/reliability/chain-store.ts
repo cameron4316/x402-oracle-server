@@ -11,6 +11,32 @@ import { open } from 'node:fs/promises';
 import type { Observation, ObservationStore } from './store.js';
 import { chainBody, nextLink, type ChainHead } from './chain.js';
 
+/**
+ * If the log does not end with a newline, a previous process was interrupted mid-write and left a
+ * torn final line. Close it with a single newline so the next observation starts on a clean line
+ * rather than being glued onto the torn bytes (which would corrupt a good observation, not just the
+ * torn one). Best-effort: a missing file or any read/write error is left for the append path to
+ * surface. The torn line itself stays — the verifier skips it and resyncs past it.
+ */
+export async function healTornTail(path: string): Promise<void> {
+  let handle;
+  try {
+    handle = await open(path, 'r+');
+  } catch {
+    return; // no log yet, or not writable here: nothing to heal
+  }
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return;
+    const { buffer, bytesRead } = await handle.read({ buffer: Buffer.alloc(1), position: size - 1 });
+    if (bytesRead === 1 && buffer[0] !== 0x0a) {
+      await handle.write('\n', size);
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
 /** The seq and hash of the last chained line in a JSONL log, read from its tail. Null if none. */
 export async function latestChainHead(path: string, tailBytes = 1_048_576): Promise<ChainHead> {
   let handle;
@@ -55,9 +81,16 @@ export class ChainedObservationStore implements ObservationStore {
     logPath: string,
     private readonly onError: (message: string, err: unknown) => void = (m, e) => console.error(m, e),
   ) {
-    this.ready = latestChainHead(logPath).then((head) => {
-      this.head = head;
-    });
+    // Heal a torn final line, then recover the head from the log's tail. If this rejects, append()
+    // awaits it inside its own try and falls back to an unchained write, so recovery failure can
+    // never lose an observation.
+    this.ready = (async () => {
+      await healTornTail(logPath);
+      this.head = await latestChainHead(logPath);
+    })();
+    // Keep a standalone rejection from surfacing as an unhandledRejection before the first append or
+    // currentHead() attaches its own await; those awaits still see the rejection and handle it.
+    void this.ready.catch(() => {});
   }
 
   /** The current head (after recovery). For digests and tests. */
@@ -68,16 +101,23 @@ export class ChainedObservationStore implements ObservationStore {
 
   append(obs: Observation): Promise<void> {
     const run = this.queue.then(async () => {
-      await this.ready;
       try {
+        // Inside the try: if head recovery (this.ready) rejected, we still write the observation
+        // below rather than losing it.
+        await this.ready;
         const link = nextLink(this.head, chainBody(obs));
         await this.inner.append({ ...obs, chain: link });
         this.head = { seq: link.seq, hash: link.hash };
       } catch (err) {
-        // Never drop an observation because chaining failed. A plain line is a chain break the
-        // verifier will report honestly, which is better than a missing observation.
+        // Never drop an observation because chaining (or head recovery) failed. A plain line is a
+        // chain break the verifier will report honestly, which is better than a missing observation.
         this.onError('[chain] could not chain an observation; writing it unchained:', err);
-        await this.inner.append(obs);
+        try {
+          await this.inner.append(obs);
+        } catch (err2) {
+          this.onError('[chain] could not write an observation at all:', err2);
+          throw err2; // nothing left to try; let the caller's own handling see it
+        }
       }
     });
     this.queue = run.catch(() => {});

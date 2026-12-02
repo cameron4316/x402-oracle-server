@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import type { Observation, ObservationStore } from '../../src/checks/reliability/store.js';
+import { ApiObservationStore, JsonlObservationStore } from '../../src/checks/reliability/store.js';
 import { chainBody, GENESIS_PREV, linkHash, nextLink, verifyChain } from '../../src/checks/reliability/chain.js';
-import { ChainedObservationStore, latestChainHead } from '../../src/checks/reliability/chain-store.js';
+import { ChainedObservationStore, healTornTail, latestChainHead } from '../../src/checks/reliability/chain-store.js';
 
 const obs = (i: number, over: Partial<Observation> = {}): Observation => ({
   target: `https://e${i}.example/x402`,
@@ -52,6 +54,19 @@ test('a well-formed chain verifies, and the head is the last link', () => {
   assert.equal(v.firstSeq, 0);
   assert.deepEqual(v.head, { seq: 24, hash: chain[24].chain!.hash });
   assert.equal(v.breakAt, null);
+  assert.deepEqual(v.breaks, []);
+});
+
+test('a non-finite number in an observation does not falsely break the chain', () => {
+  // A broken endpoint can report x402Version as 1e999 (→ Infinity). JSON cannot hold it: the stored
+  // line writes null. The hash must commit to that same null, not to Infinity, so the chain verifies.
+  const weird = obs(0, { x402Version: Infinity as unknown as number });
+  const link = nextLink(null, chainBody(weird));
+  const record = JSON.parse(JSON.stringify({ ...weird, chain: link })) as Observation; // as it is stored and re-read
+  assert.equal(record.x402Version, null);
+  const v = verifyChain([record]);
+  assert.equal(v.ok, true, v.reason ?? 'chain should verify');
+  assert.equal(v.chained, 1);
 });
 
 test('leading unchained observations (written before chaining) are allowed and skipped', () => {
@@ -178,4 +193,67 @@ test('an observation is never lost when chaining fails: it is written unchained'
   // The chain continues from genesis on the next write (the failed one advanced nothing).
   await store.append(obs(2));
   assert.equal(written[1].chain!.seq, 0);
+});
+
+// --- the verifier reports every break, and keeps checking past each one ---
+
+test('two separate breaks are both reported, and intact segments after them still count', () => {
+  const chain = chainOf(12);
+  chain[3] = { ...chain[3], latencyMs: 777 }; // break 1: body no longer matches its hash
+  chain[8] = { ...chain[8], latencyMs: 888 }; // break 2: a second, independent edit
+  const v = verifyChain(chain);
+  assert.equal(v.ok, false);
+  assert.equal(v.breaks.length, 2);
+  assert.deepEqual(v.breaks.map((b) => b.at), [3, 8]);
+  assert.equal(v.breakAt, 3); // back-compat: the first
+  // Every untouched record after each break still verifies against the resync anchor.
+  assert.equal(v.chained, 10); // 12 records, the 2 edited ones are anchors, not counted
+  assert.equal(v.head!.seq, 11);
+});
+
+// --- a torn final line is healed so the next observation is not glued onto it ---
+
+test('a torn last line (no trailing newline) is healed before the next append', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chain-'));
+  const logPath = join(dir, 'observations.jsonl');
+  const existing = chainOf(4);
+  // Write 4 good lines, then a torn partial 5th line with NO trailing newline (a crash mid-write).
+  const body = existing.map((o) => JSON.stringify(o)).join('\n') + '\n';
+  const torn = '{"target":"https://e.example/x402","at":"2026-12-02T12:05:00.00'; // cut off
+  writeFileSync(logPath, body + torn);
+
+  await healTornTail(logPath);
+  const healed = readFileSync(logPath, 'utf8');
+  assert.ok(healed.endsWith('\n'), 'the torn line now ends with a newline');
+
+  // A real append through the store goes on its own clean line, continuing from the recovered head.
+  const inner = new JsonlObservationStore(logPath);
+  const store = new ChainedObservationStore(inner, logPath);
+  await store.append(obs(100));
+  const lines = readFileSync(logPath, 'utf8').split('\n').filter((l) => l.trim());
+  const last = JSON.parse(lines[lines.length - 1]) as Observation; // the torn bytes did not corrupt it
+  assert.equal(last.target, 'https://e100.example/x402');
+  assert.equal(last.chain!.seq, 4, 'it continues from the last good head, not genesis');
+});
+
+// --- the paid store reads history + one-shot but writes only one-shot ---
+
+test('ApiObservationStore merges both sources on read, and writes only to the one-shot log', async () => {
+  const history = new ArrayStore();
+  const oneShot = new ArrayStore();
+  // Seed the history (as the monitor would) and the one-shot store (an earlier live probe).
+  history.written.push(obs(1, { target: 't', at: '2026-12-02T12:01:00.000Z' }));
+  oneShot.written.push(obs(2, { target: 't', at: '2026-12-02T12:00:00.000Z' }));
+  // Override readForTarget to return this store's own rows (ArrayStore returns [] by default).
+  history.readForTarget = async () => history.written;
+  oneShot.readForTarget = async () => oneShot.written;
+
+  const api = new ApiObservationStore(history, oneShot);
+  const merged = await api.readForTarget('t');
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged.map((o) => o.at), ['2026-12-02T12:00:00.000Z', '2026-12-02T12:01:00.000Z'], 'oldest first');
+
+  await api.append(obs(3));
+  assert.equal(oneShot.written.length, 2, 'the append landed in the one-shot log');
+  assert.equal(history.written.length, 1, 'the chained history log was never written to');
 });

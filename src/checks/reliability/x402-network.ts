@@ -160,7 +160,10 @@ export function summarizeRequirements(value: unknown): PaymentRequirementsSummar
   const ext = obj.extensions;
   return {
     parsed: true,
-    x402Version: typeof obj.x402Version === 'number' ? obj.x402Version : null,
+    // Only a finite number: a response carrying 1e999 (→ Infinity) or similar is recorded as null,
+    // not a value JSON cannot round-trip. A non-finite number would serialize to null on disk but
+    // stay Infinity in memory, so the recorded observation and its re-read form would differ.
+    x402Version: Number.isFinite(obj.x402Version) ? (obj.x402Version as number) : null,
     acceptedNetworks: [...networks],
     hasBazaarExtension: !!ext && typeof ext === 'object' && 'bazaar' in (ext as object),
   };

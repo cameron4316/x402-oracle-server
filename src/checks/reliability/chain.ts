@@ -34,10 +34,17 @@ export interface ChainLink {
 /** The newest link: the seq and hash to build the next link from. Null means no link yet (genesis). */
 export type ChainHead = { seq: number; hash: string } | null;
 
-/** The observation without its chain field: exactly what a link's hash commits to. */
+/**
+ * The observation without its chain field, in exactly the JSON form it is persisted and re-read as:
+ * a link's hash commits to this. The round-trip through JSON.stringify/parse is deliberate — it
+ * collapses any value the log cannot hold (a non-finite number such as Infinity or NaN becomes null,
+ * an `undefined` field is dropped) to precisely what JsonlObservationStore writes and the verifier
+ * later parses. Without it, the hash could commit to bytes that differ from the stored line, and a
+ * chain would read as broken when it is not.
+ */
 export function chainBody(obs: Observation): Omit<Observation, 'chain'> {
   const { chain: _omit, ...body } = obs;
-  return body;
+  return JSON.parse(JSON.stringify(body)) as Omit<Observation, 'chain'>;
 }
 
 export function linkHash(prev: string, seq: number, body: unknown): string {
@@ -54,13 +61,20 @@ export function nextLink(head: ChainHead, body: unknown): ChainLink {
 const isLink = (v: unknown): v is ChainLink =>
   !!v && typeof v === 'object' && typeof (v as ChainLink).seq === 'number' && typeof (v as ChainLink).prev === 'string' && typeof (v as ChainLink).hash === 'string';
 
+/** One place the chain did not hold, by record index (0-based over the records fed to the verifier). */
+export interface ChainBreak {
+  at: number;
+  reason: string;
+}
+
 export interface ChainVerdict {
   ok: boolean;
-  chained: number; // how many chained observations were checked
+  chained: number; // how many links fully verified (break/resync-anchor records are not counted)
   firstSeq: number | null;
-  head: ChainHead; // the last valid link, or null if none / broken before the first
-  breakAt: number | null; // index of the record where the chain first broke, or null
-  reason?: string;
+  head: ChainHead; // the last verified link, or null if none
+  breaks: ChainBreak[]; // every break found, in log order (empty when ok)
+  breakAt: number | null; // breaks[0]?.at ?? null — the first break, for callers that want just one
+  reason?: string; // breaks[0]?.reason
 }
 
 /**
@@ -68,7 +82,13 @@ export interface ChainVerdict {
  * memory. Leading records with no chain (written before chaining was enabled) are allowed and
  * skipped. Once a chained record is seen, the chain has begun: from there every record must be
  * chained, its seq must increase by one, its prev must equal the previous link's hash, and its hash
- * must recompute. After the first break, later records are not checked (the verdict names where).
+ * must recompute.
+ *
+ * A break does NOT stop the check. The verifier records where and why, then resyncs — it adopts the
+ * offending record's own link as the start of a new segment (or, if that record has no usable link,
+ * waits for the next one) and keeps going. So the verdict names EVERY break in the log, and how much
+ * verified after each, instead of hiding everything past the first problem. `chained` counts only the
+ * links that fully verified; a resync anchor is not one of them.
  *
  * `from` continues a chain whose earlier part was already checked (e.g. a tail against a known head).
  * Null (the default) requires the first link to be genesis (seq 0, prev GENESIS_PREV).
@@ -76,52 +96,75 @@ export interface ChainVerdict {
 export class ChainVerifier {
   private head: ChainHead;
   private started: boolean;
+  private requireGenesis: boolean;
   private index = -1;
   private chained = 0;
   private firstSeq: number | null = null;
-  private broken: { at: number; reason: string } | null = null;
+  private breaks: ChainBreak[] = [];
 
   constructor(from: ChainHead = null) {
     this.head = from;
     this.started = from !== null;
+    this.requireGenesis = from === null; // only the very first link of a fresh chain must be genesis
   }
 
   push(record: Observation): void {
     this.index++;
-    if (this.broken) return;
     const i = this.index;
     const link = record.chain;
     if (!this.started) {
-      if (link === undefined) return; // still in the pre-chain prefix
-      this.started = true;
-      if (!isLink(link)) return this.fail(i, 'first link is malformed');
-      if (link.seq !== 0 || link.prev !== GENESIS_PREV) return this.fail(i, 'chain does not begin at genesis');
-      if (linkHash(GENESIS_PREV, 0, chainBody(record)) !== link.hash) return this.fail(i, 'first link hash does not match');
+      if (link === undefined) return; // pre-chain prefix, or waiting to resync after a break
+      if (!isLink(link)) return this.breakAt_(i, 'malformed link where a chain segment should begin', record);
+      if (this.requireGenesis) {
+        if (link.seq !== 0 || link.prev !== GENESIS_PREV) return this.breakAt_(i, 'chain does not begin at genesis', record);
+        if (linkHash(GENESIS_PREV, 0, chainBody(record)) !== link.hash) return this.breakAt_(i, 'first link hash does not match', record);
+      }
+      this.requireGenesis = false;
       this.accept(link);
       return;
     }
-    if (link === undefined) return this.fail(i, 'an unchained observation appears after the chain began');
-    if (!isLink(link)) return this.fail(i, 'malformed link');
+    if (link === undefined) return this.breakAt_(i, 'an unchained observation appears after the chain began', record);
+    if (!isLink(link)) return this.breakAt_(i, 'malformed link', record);
     const head = this.head as { seq: number; hash: string };
-    if (link.seq !== head.seq + 1) return this.fail(i, `seq ${link.seq}, expected ${head.seq + 1}`);
-    if (link.prev !== head.hash) return this.fail(i, 'prev does not match the previous hash');
-    if (linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) return this.fail(i, 'hash does not match the observation');
+    if (link.seq !== head.seq + 1) return this.breakAt_(i, `seq ${link.seq}, expected ${head.seq + 1}`, record);
+    if (link.prev !== head.hash) return this.breakAt_(i, 'prev does not match the previous hash', record);
+    if (linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) return this.breakAt_(i, 'hash does not match the observation', record);
     this.accept(link);
   }
 
   private accept(link: ChainLink): void {
     this.head = { seq: link.seq, hash: link.hash };
+    this.started = true;
     if (this.firstSeq === null) this.firstSeq = link.seq;
     this.chained++;
   }
-  private fail(at: number, reason: string): void {
-    this.broken = { at, reason };
+
+  // Record a break, then resync so the rest of the log is still checked. If the offending record
+  // carries a usable link we adopt it as a new segment anchor (its own claimed seq/hash become the
+  // head, no genesis required); otherwise we wait for the next record that does.
+  private breakAt_(at: number, reason: string, record: Observation): void {
+    this.breaks.push({ at, reason });
+    this.requireGenesis = false;
+    const link = record.chain;
+    if (isLink(link)) {
+      this.head = { seq: link.seq, hash: link.hash };
+      this.started = true;
+    } else {
+      this.started = false;
+    }
   }
 
   result(): ChainVerdict {
-    return this.broken
-      ? { ok: false, chained: this.chained, firstSeq: this.firstSeq, head: this.head, breakAt: this.broken.at, reason: this.broken.reason }
-      : { ok: true, chained: this.chained, firstSeq: this.firstSeq, head: this.head, breakAt: null };
+    const ok = this.breaks.length === 0;
+    return {
+      ok,
+      chained: this.chained,
+      firstSeq: this.firstSeq,
+      head: this.head,
+      breaks: this.breaks,
+      breakAt: ok ? null : this.breaks[0].at,
+      ...(ok ? {} : { reason: this.breaks[0].reason }),
+    };
   }
 }
 

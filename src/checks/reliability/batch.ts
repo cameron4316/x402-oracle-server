@@ -1,7 +1,9 @@
 import type { CheckResult } from '../types.js';
 import { summarize, statusFromScore } from './score.js';
-import { reliabilityStore, reliabilityTargetRegistry } from './index.js';
-import { checkTarget } from './target-url.js';
+import { enrollmentInternals, reliabilityStore, reliabilityTargetRegistry } from './index.js';
+import { checkTarget, TargetRejectedError } from './target-url.js';
+import { describeRefusedTargetsResolved } from './target-resolve.js';
+import type { Observation } from './store.js';
 import { DEFAULT_WINDOW_HOURS, parseWindowHours } from './window.js';
 
 
@@ -41,9 +43,20 @@ export async function reliabilityBatch(rawTargets: unknown[], windowHours: numbe
     if (targets.length >= MAX_BATCH_TARGETS) break;
   }
 
+  const history = new Map<string, Observation[]>();
+  for (const target of targets) history.set(target, await reliabilityStore.readForTarget(target, windowMs));
+
+  // Targets with no history are about to be enrolled. One whose host resolves to a private address
+  // or to this machine is refused first, and the whole batch with it: refuse rather than skip, so
+  // nobody pays for a batch in which some targets were silently dropped. Thrown before anything is
+  // enrolled; the HTTP handler answers 400, which is never charged.
+  const fresh = targets.filter((t) => history.get(t)!.length === 0);
+  const refused = await describeRefusedTargetsResolved(fresh, enrollmentInternals.resolve);
+  if (refused) throw new TargetRejectedError(refused);
+
   const results: CheckResult[] = [];
   for (const target of targets) {
-    const obs = await reliabilityStore.readForTarget(target, windowMs);
+    const obs = history.get(target)!;
     if (obs.length === 0) {
       // No history yet: start monitoring it, return `unknown` now (no inline probe).
       await reliabilityTargetRegistry.enroll(target);

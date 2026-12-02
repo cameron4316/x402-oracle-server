@@ -5,7 +5,8 @@ import { summarize, statusFromScore } from './score.js';
 import { probe } from './monitor.js';
 import { TargetRegistry } from './targets.js';
 import { CONFIG } from '../../config.js';
-import { assertTarget } from './target-url.js';
+import { assertTarget, TargetRejectedError } from './target-url.js';
+import { systemResolver } from './target-resolve.js';
 import { parseWindowHours } from './window.js';
 
 // Single shared store instance — the monitor writes to it, the paid check reads from it.
@@ -16,6 +17,9 @@ const targetRegistry = new TargetRegistry(
   join(dirname(CONFIG.observationLog), 'targets.json'),
   CONFIG.monitorTargets,
 );
+
+// The two things that reach outside this process before a target is enrolled. Tests replace them.
+export const enrollmentInternals = { probe, resolve: systemResolver };
 
 export const reliabilityCheck: Check = {
   id: 'reliability',
@@ -44,7 +48,14 @@ export const reliabilityCheck: Check = {
       // here on. A single probe can't support a stood-behind score (see MIN_OBSERVATIONS in
       // score.ts) — that's expected and surfaced via `confidence` below, not hidden.
       confidence = 'one-shot';
-      const liveObs = await probe(target);
+      const liveObs = await enrollmentInternals.probe(target);
+      // The probe refused it (its host resolves to a private address or to this machine, or it
+      // redirected to one): there is no reading to report, and it must not be enrolled, or the
+      // monitor would try it and refuse it on every round for ever. Thrown before anything is
+      // stored; the HTTP handler answers 400, which is never charged.
+      if (liveObs.error?.startsWith('refused:')) {
+        throw new TargetRejectedError(liveObs.error.slice('refused:'.length).trim());
+      }
       await store.append(liveObs);
       await targetRegistry.enroll(target);
       obs = [liveObs];

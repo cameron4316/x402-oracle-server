@@ -2,7 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { failHost, pinHost, pinnedDispatcher } from './pinned-fetch.js';
 import type { Observation, ObservationStore } from './store.js';
-import { checkTarget, isRefusedAddress } from './target-url.js';
+import { checkTarget, isOwnAddress, isRefusedAddress } from './target-url.js';
 import { decodePaymentRequiredHeader, summarizeRequirements } from './x402-network.js';
 
 type ProbeMethod = 'GET' | 'POST';
@@ -56,7 +56,8 @@ async function assertProbeable(url: string, resolve: Resolver, signal: AbortSign
     return;
   }
   if (addresses.some((a) => isRefusedAddress(a.address))) {
-    const refusal = new RefusedHopError('refused: host resolves to a private or reserved address');
+    const toSelf = addresses.some((a) => isOwnAddress(a.address));
+    const refusal = new RefusedHopError(toSelf ? 'refused: host resolves to this service itself' : 'refused: host resolves to a private or reserved address');
     failHost(host, refusal);
     throw refusal;
   }

@@ -1,0 +1,28 @@
+// src/terms-page.ts: the terms render and plain-text form.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { renderTermsPage, termsText, TERMS_PAGE_HEADERS, TERMS_UPDATED, TERMS_VERSION } from '../src/terms-page.js';
+
+test('the terms page states its version, the key honest points, and loads nothing external', () => {
+  const html = renderTermsPage();
+  assert.ok(html.includes(TERMS_VERSION) && html.includes(TERMS_UPDATED));
+  assert.match(html, /measurement at the stated time, not a guarantee/);
+  assert.match(html, /without warranties of any kind/);
+  assert.match(html, /no uptime guarantee/);
+  assert.match(html, /receive-only/);
+  assert.doesNotMatch(html, /<script/i);
+  // Only this page's own <style>, by hash.
+  const style = html.slice(html.indexOf('<style>') + 7, html.indexOf('</style>'));
+  const hash = `'sha256-${createHash('sha256').update(style, 'utf8').digest('base64')}'`;
+  assert.ok(TERMS_PAGE_HEADERS['Content-Security-Policy'].includes(`style-src ${hash}`));
+  assert.match(TERMS_PAGE_HEADERS['Content-Security-Policy'], /^default-src 'none'/);
+});
+
+test('the plain-text terms carry the same version and headings', () => {
+  const text = termsText();
+  assert.match(text, new RegExp(`Version ${TERMS_VERSION.replace(/[()]/g, '\\$&')}`));
+  assert.match(text, /WHAT A SCORE IS, AND IS NOT/);
+  assert.match(text, /NO WARRANTY/);
+  assert.ok(!text.includes('<')); // genuinely plain text
+});

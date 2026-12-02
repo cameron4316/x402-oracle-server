@@ -114,6 +114,34 @@ await check('GET /.well-known/security.txt -> text/plain with Contact and a futu
   expect(expires && Date.parse(expires) > Date.now(), `Expires ${expires}`);
 });
 
+await check('GET /status.json -> live status, API up', async () => {
+  const res = await get('/status.json');
+  expect(res.status === 200, `status ${res.status}`);
+  expect(ctype(res) === 'application/json', `content-type ${ctype(res)}`);
+  const s = await res.json();
+  expect(s.service === 'hosannaith', `service ${s.service}`);
+  expect(s.api && s.api.up === true, 'api.up !== true');
+  expect(s.status === 'operational' || s.status === 'monitoring_delayed', `status ${s.status}`);
+  expect(typeof s.monitor.targetsMonitored === 'number', 'targetsMonitored not a number');
+});
+
+await check('GET /status -> a page with a locked-down CSP', async () => {
+  const res = await get('/status');
+  expect(res.status === 200, `status ${res.status}`);
+  expect(ctype(res) === 'text/html', `content-type ${ctype(res)}`);
+  const csp = res.headers.get('content-security-policy') ?? '';
+  expect(csp.startsWith("default-src 'none'") && /style-src 'sha256-/.test(csp), `CSP ${csp}`);
+  expect(!/<script/i.test(await res.text()), 'status page must carry no script');
+});
+
+await check('GET /terms and /terms.txt -> the service terms', async () => {
+  const html = await get('/terms');
+  expect(html.status === 200 && ctype(html) === 'text/html', `/terms ${html.status} ${ctype(html)}`);
+  expect(/not a guarantee/.test(await html.text()), '/terms missing the measurement-not-guarantee line');
+  const txt = await get('/terms.txt');
+  expect(txt.status === 200 && ctype(txt) === 'text/plain', `/terms.txt ${txt.status} ${ctype(txt)}`);
+});
+
 await check('GET /schema/constructor.json -> 404 Problem Details (no prototype lookup)', async () => {
   await expectProblem(await get('/schema/constructor.json'), 404);
 });

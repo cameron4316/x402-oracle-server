@@ -36,7 +36,11 @@ export interface StatusInput {
 
 export interface Status {
   service: 'hosannaith';
-  status: 'operational' | 'monitoring_delayed';
+  // 'operational' only when every checked component is healthy. 'degraded' when any is not — the
+  // monitor has gone quiet, or results are being served unsigned. `degraded` lists the reasons so a
+  // consumer need not re-derive them, and the page never claims more than it actually checks.
+  status: 'operational' | 'degraded';
+  degraded: string[];
   time: string;
   network: string;
   api: { up: true; uptimeSeconds: number };
@@ -51,14 +55,22 @@ export function buildStatus(input: StatusInput): Status {
   const latestMs = input.latestObservationAt ? Date.parse(input.latestObservationAt) : NaN;
   const secondsSinceLatest = Number.isFinite(latestMs) ? Math.max(0, Math.round((input.now - latestMs) / 1000)) : null;
   const healthy = secondsSinceLatest !== null && input.now - latestMs <= MONITOR_STALE_AFTER_MS;
+  const signingOn = input.signingKid !== null;
+  // Only the components this page actually checks, each stated plainly. Signing counts: unsigned
+  // results cannot be independently verified, which for this service is a reduced state, not a
+  // detail. The API is always up here — it is serving this page.
+  const degraded: string[] = [];
+  if (!healthy) degraded.push('the monitor has not recorded an observation recently');
+  if (!signingOn) degraded.push('results are being served unsigned');
   return {
     service: 'hosannaith',
-    status: healthy ? 'operational' : 'monitoring_delayed',
+    status: degraded.length === 0 ? 'operational' : 'degraded',
+    degraded,
     time: new Date(input.now).toISOString(),
     network: input.network,
     api: { up: true, uptimeSeconds: Math.round(input.apiUptimeSeconds) },
     monitor: { healthy, targetsMonitored: input.targetsMonitored, latestObservationAt: input.latestObservationAt, secondsSinceLatest },
-    signing: { enabled: input.signingKid !== null, kid: input.signingKid },
+    signing: { enabled: signingOn, kid: input.signingKid },
     incidents: input.incidents,
     links: {
       site: SITE_URL,
@@ -135,6 +147,11 @@ function uptime(seconds: number): string {
 
 export function renderStatusPage(s: Status): string {
   const operational = s.status === 'operational';
+  // State exactly what is checked, never a blanket "all systems" claim. When operational, name the
+  // three things that are actually true; when degraded, name the problems the service found.
+  const banner = operational
+    ? 'Operational. The API is up, the monitor is writing observations, and results are signed.'
+    : `Degraded. The API is up, but ${s.degraded.join('; ')}.`;
   const incidents = s.incidents
     .map(
       (i) =>
@@ -159,8 +176,8 @@ export function renderStatusPage(s: Status): string {
 <main>
 <div class="top"><a class="brand" href="${SITE_URL}">Hosannaith</a><span class="kind">Service status</span></div>
 <h1>Status</h1>
-<div class="banner ${operational ? 'ok' : 'warn'}"><span class="dot"></span>${operational ? 'All systems operational.' : 'Monitoring is delayed. The API is up; the monitor has not recorded an observation recently.'}</div>
-<p class="soft">As of ${esc(when(s.time))}. This page refreshes itself. Status reflects what can be checked from the service: it is not a guarantee of future availability. See the <a href="/terms">terms</a>.</p>
+<div class="banner ${operational ? 'ok' : 'warn'}"><span class="dot"></span>${esc(banner)}</div>
+<p class="soft">As of ${esc(when(s.time))}. This page refreshes itself. It reports only what the service can check about itself — the API, the monitor, and signing — and is not a guarantee of future availability. See the <a href="/terms">terms</a>.</p>
 
 <h2>Now</h2>
 <dl>
@@ -232,7 +249,10 @@ export async function loadIncidents(path: string): Promise<Incident[]> {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter(isIncident)
-      .map((i) => ({ date: i.date, title: i.title, status: i.status, ...(typeof i.summary === 'string' ? { summary: i.summary } : {}), ...(typeof i.url === 'string' ? { url: i.url } : {}) }))
+      // Only an https:// link is kept. The incidents file is operator-controlled, but a bad or
+      // copy-pasted value (http://, or a javascript:/data: scheme) must never become a live link on
+      // the status page; drop the url rather than render something unsafe.
+      .map((i) => ({ date: i.date, title: i.title, status: i.status, ...(typeof i.summary === 'string' ? { summary: i.summary } : {}), ...(typeof i.url === 'string' && /^https:\/\//i.test(i.url) ? { url: i.url } : {}) }))
       .sort((a, b) => b.date.localeCompare(a.date));
   } catch {
     return [];

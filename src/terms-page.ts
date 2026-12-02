@@ -22,6 +22,13 @@ interface Section {
 
 const SECTIONS: Section[] = [
   {
+    heading: 'These terms',
+    paragraphs: [
+      `This is version ${TERMS_VERSION} of the Hosannaith service terms, in force from ${TERMS_UPDATED}. They apply whenever you use the service — the monitored reports, the paid x402 endpoint, the hosted tool, or the software library. By using the service you accept the version in force at the time of use; if you do not accept these terms, do not use the service.`,
+      'These terms may be revised. The version in force and its date are always shown at the top of this page, and a material change will be announced where practical. This is an early version; a formal operating entity and governing law will be stated here once settled.',
+    ],
+  },
+  {
     heading: 'What Hosannaith is',
     paragraphs: [
       'Hosannaith is an independent service that continuously monitors x402 payment endpoints and reports a reliability score and related measurements (uptime, correct payment-required behaviour, and latency). It is offered over the x402 protocol on the Algorand network, and also as a hosted tool and a software library.',
@@ -53,13 +60,22 @@ const SECTIONS: Section[] = [
     heading: 'Payments',
     paragraphs: [
       'Paid requests are settled per request in USDC through the x402 protocol. The receiving address is receive-only; Hosannaith does not take custody of, hold, or transmit your funds beyond settling the fee for a request. A completed paid request is not refundable except where required by law or where the service failed to return a result for a settled payment.',
+      `If a payment settled but the service did not return a result, email ${CONTACT} with the paying address and the settlement transaction. Once confirmed against the service’s own records, the fee for that request is refunded to the paying address. There is no account to credit; a refund goes back to the address that paid.`,
       'You are responsible for the wallet and keys you use to pay, and for any network fees.',
+    ],
+  },
+  {
+    heading: 'What we record',
+    paragraphs: [
+      'For every monitored endpoint, Hosannaith keeps an append-only history of its own observations: the time of each check, the HTTP status, whether payment was correctly required, latency, and similar response metadata. This history is the basis of a score and is kept indefinitely because it cannot be backfilled. It records how an endpoint responded, not the contents it serves.',
+      'For a paid request, the service records a minimal audit line — the settlement receipt, or the quote it offered — with no payment payloads and no request query strings. Hosannaith requires no account and collects no personal information beyond what an x402 payment itself carries on-chain.',
     ],
   },
   {
     heading: 'Acceptable use',
     paragraphs: [
-      'Do not use the service to manufacture or inflate transaction volume, to attack, overload, or probe endpoints you are not authorised to test, or to break any law. Do not present a Hosannaith score as something it is not, alter a signed result, or imply Hosannaith endorses an endpoint.',
+      'Requesting a reliability check causes Hosannaith to make a small number of ordinary, read-only requests to the endpoint you name — the same thing the background monitor does. Use the service only against endpoints that are publicly offered for use, and not against systems that are private, internal, or that you have been asked to stop testing.',
+      'Do not use the service to manufacture or inflate transaction volume, to launch a denial-of-service against or otherwise deliberately overload any endpoint or Hosannaith itself, or to break any law. Do not present a Hosannaith score as something it is not, alter a signed result, or imply that Hosannaith endorses an endpoint.',
       'Endpoints measured by Hosannaith are operated by third parties. A score is about an endpoint’s observed behaviour, not about the people or company behind it.',
     ],
   },
@@ -72,7 +88,7 @@ const SECTIONS: Section[] = [
   {
     heading: 'Contact',
     paragraphs: [
-      `General contact: ${CONTACT}. Security reports: see the security policy and security.txt. These terms are an early version and will be revised; a formal operating entity and governing law will be stated here once settled.`,
+      `General contact: ${CONTACT}. Security reports: see the security policy and security.txt.`,
     ],
   },
 ];

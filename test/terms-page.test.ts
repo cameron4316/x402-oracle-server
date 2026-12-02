@@ -11,6 +11,17 @@ test('the terms page states its version, the key honest points, and loads nothin
   assert.match(html, /without warranties of any kind/);
   assert.match(html, /no uptime guarantee/);
   assert.match(html, /receive-only/);
+  // In force from the stated date, acceptance by use.
+  assert.match(html, /in force from/);
+  assert.match(html, /you accept the version in force at the time of use/);
+  // A real refund route, not just "not refundable".
+  assert.match(html, /refunded to the paying address/);
+  // A what-we-record section, honest about the audit line.
+  assert.match(html, /What we record/);
+  assert.match(html, /no payment payloads and no request query strings/);
+  // Acceptable use must not forbid the product itself: checking a public endpoint you do not own.
+  assert.match(html, /publicly offered for use/);
+  assert.doesNotMatch(html, /probe endpoints you are not authorised to test/);
   assert.doesNotMatch(html, /<script/i);
   // Only this page's own <style>, by hash.
   const style = html.slice(html.indexOf('<style>') + 7, html.indexOf('</style>'));

@@ -121,7 +121,8 @@ await check('GET /status.json -> live status, API up', async () => {
   const s = await res.json();
   expect(s.service === 'hosannaith', `service ${s.service}`);
   expect(s.api && s.api.up === true, 'api.up !== true');
-  expect(s.status === 'operational' || s.status === 'monitoring_delayed', `status ${s.status}`);
+  expect(s.status === 'operational' || s.status === 'degraded', `status ${s.status}`);
+  expect(Array.isArray(s.degraded), 'degraded not an array');
   expect(typeof s.monitor.targetsMonitored === 'number', 'targetsMonitored not a number');
 });
 

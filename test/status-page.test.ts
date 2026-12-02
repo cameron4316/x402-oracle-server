@@ -27,30 +27,33 @@ const base: StatusInput = {
 };
 const tmp = () => join(mkdtempSync(join(tmpdir(), 'status-')), 'f');
 
-test('a recent observation is operational; a stale or missing one is monitoring_delayed', () => {
+test('all components healthy is operational; a stale or missing observation is degraded', () => {
   const ok = buildStatus(base);
   assert.equal(ok.status, 'operational');
+  assert.deepEqual(ok.degraded, []);
   assert.equal(ok.monitor.healthy, true);
   assert.equal(ok.monitor.secondsSinceLatest, 120);
   assert.equal(ok.api.up, true);
   assert.equal(ok.signing.enabled, true);
 
   const stale = buildStatus({ ...base, latestObservationAt: new Date(now - MONITOR_STALE_AFTER_MS - 1000).toISOString() });
-  assert.equal(stale.status, 'monitoring_delayed');
+  assert.equal(stale.status, 'degraded');
   assert.equal(stale.monitor.healthy, false);
+  assert.match(stale.degraded.join(' '), /monitor/);
 
   const none = buildStatus({ ...base, latestObservationAt: null });
-  assert.equal(none.status, 'monitoring_delayed');
+  assert.equal(none.status, 'degraded');
   assert.equal(none.monitor.secondsSinceLatest, null);
   // Exactly at the threshold is still healthy.
   assert.equal(buildStatus({ ...base, latestObservationAt: new Date(now - MONITOR_STALE_AFTER_MS).toISOString() }).monitor.healthy, true);
 });
 
-test('signing off is reported as off, not as an incident', () => {
+test('signing off is degraded, not operational, and says why', () => {
   const s = buildStatus({ ...base, signingKid: null });
   assert.equal(s.signing.enabled, false);
   assert.equal(s.signing.kid, null);
-  assert.equal(s.status, 'operational'); // signing is a config state, not degraded
+  assert.equal(s.status, 'degraded'); // unsigned results cannot be independently verified
+  assert.match(s.degraded.join(' '), /unsigned/);
 });
 
 test('the page renders the banner, counts, and incidents, and escapes incident text', () => {
@@ -59,7 +62,8 @@ test('the page renders the banner, counts, and incidents, and escapes incident t
     incidents: [{ date: '2026-12-02', title: 'HEAD bypass <fixed>', status: 'resolved', summary: 'A & B', url: 'https://example.com/n' }],
   });
   const html = renderStatusPage(s);
-  assert.match(html, /All systems operational\./);
+  assert.match(html, /Operational\. The API is up, the monitor is writing observations, and results are signed\./);
+  assert.doesNotMatch(html, /All systems operational/);
   assert.match(html, /83/);
   assert.match(html, /HEAD bypass &lt;fixed&gt;/);
   assert.match(html, /A &amp; B/);
@@ -73,10 +77,17 @@ test('the page renders the banner, counts, and incidents, and escapes incident t
   assert.match(STATUS_PAGE_HEADERS['Content-Security-Policy'], /^default-src 'none'/);
 });
 
-test('a delayed monitor shows the warning banner', () => {
+test('a delayed monitor shows the degraded banner naming the reason', () => {
   const html = renderStatusPage(buildStatus({ ...base, latestObservationAt: null }));
-  assert.match(html, /Monitoring is delayed/);
+  assert.match(html, /Degraded\. The API is up, but/);
+  assert.match(html, /monitor has not recorded an observation recently/);
   assert.match(html, /no observations yet/);
+});
+
+test('signing off shows the degraded banner naming unsigned results', () => {
+  const html = renderStatusPage(buildStatus({ ...base, signingKid: null }));
+  assert.match(html, /Degraded\. The API is up, but/);
+  assert.match(html, /results are being served unsigned/);
 });
 
 test('latestObservationAt reads the last timestamp from the tail, even when the window cuts a line', async () => {
@@ -106,6 +117,19 @@ test('loadIncidents reads valid entries newest first, and never breaks on bad in
   const got = await loadIncidents(file);
   assert.deepEqual(got.map((i) => i.title), ['Newer', 'Older']);
   assert.equal(got[0].summary, 'x');
+  assert.equal(got[0].url, 'https://e/x');
+
+  // Only https links survive: a non-https url is dropped rather than rendered on the page.
+  const scheme = tmp();
+  writeFileSync(scheme, JSON.stringify([
+    { date: '2026-12-02', title: 'http', status: 'resolved', url: 'http://e/x' },
+    { date: '2026-12-01', title: 'js', status: 'resolved', url: 'javascript:alert(1)' },
+    { date: '2026-11-30', title: 'ok', status: 'resolved', url: 'https://e/y' },
+  ]));
+  const kept = await loadIncidents(scheme);
+  assert.equal(kept.find((i) => i.title === 'http')?.url, undefined);
+  assert.equal(kept.find((i) => i.title === 'js')?.url, undefined);
+  assert.equal(kept.find((i) => i.title === 'ok')?.url, 'https://e/y');
 
   const bad = tmp();
   writeFileSync(bad, '{ not json');

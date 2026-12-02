@@ -22,11 +22,13 @@ console.log(
   `[monitor] ${CONFIG.monitorConcurrency} host(s) at a time; an on-demand target that has not asked for payment in ` +
     `${CONFIG.monitorOnDemandGraceDays} day(s) is dropped (state in ${stateFile})`,
 );
+console.log(`[monitor] tamper-evident chaining ${CONFIG.chainObservations ? 'on' : 'off'}`);
 startMonitor({
   targets: () => reliabilityTargetRegistry.list(),
   intervalSeconds: CONFIG.monitorIntervalSeconds,
   store: reliabilityStore,
   concurrency: CONFIG.monitorConcurrency,
+  chainLogPath: CONFIG.chainObservations ? CONFIG.observationLog : null,
   lifecycle: {
     seeds: new Set(CONFIG.monitorTargets),
     graceDays: CONFIG.monitorOnDemandGraceDays,

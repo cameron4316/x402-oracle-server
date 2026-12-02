@@ -180,6 +180,14 @@ observation per target per interval, append-only, to `data/observations.jsonl`. 
 compounds and cannot be reconstructed later — every score above is backed by real, continuous
 observation, not a synthetic estimate.
 
+That history is **tamper-evident**: each observation carries a hash that folds in the previous
+observation's hash, so changing, reordering, or dropping any past observation breaks every later
+hash (`src/checks/reliability/chain.ts`). Walk the log and check it with
+`node_modules/.bin/tsx scripts/verify-chain.ts`. This proves the history was not rewritten after it
+was recorded; it does not by itself prove a single server recorded the truth at the time (a second
+probe location and an on-chain anchor are planned). Chaining is on by default; `CHAIN_OBSERVATIONS=0`
+turns it off.
+
 ---
 
 ## For developers

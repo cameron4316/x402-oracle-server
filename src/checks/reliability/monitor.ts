@@ -4,6 +4,7 @@ import { failHost, pinHost, pinnedDispatcher } from './pinned-fetch.js';
 import type { Observation, ObservationStore } from './store.js';
 import { checkTarget, isOwnAddress, isRefusedAddress } from './target-url.js';
 import { DAY_MS, isExpired, note, reconcile, standing, type TargetStates } from './target-lifecycle.js';
+import { ChainedObservationStore } from './chain-store.js';
 import { decodePaymentRequiredHeader, summarizeRequirements } from './x402-network.js';
 
 type ProbeMethod = 'GET' | 'POST';
@@ -293,8 +294,12 @@ export function startMonitor(opts: {
   /** How many hosts are probed at the same time. Default 1: one target after another. */
   concurrency?: number;
   lifecycle?: MonitorLifecycle;
+  /** When set, observations are written tamper-evidently (chain.ts), chaining onto this log's tail. */
+  chainLogPath?: string | null;
 }): () => void {
-  const { targets, intervalSeconds, store, resolve = systemResolver, concurrency = 1, lifecycle } = opts;
+  const { targets, intervalSeconds, store, resolve = systemResolver, concurrency = 1, lifecycle, chainLogPath = null } = opts;
+  // Chaining wraps the store's writes; reads and everything else are unchanged.
+  const writeStore = chainLogPath ? new ChainedObservationStore(store, chainLogPath) : store;
   const getTargets = typeof targets === 'function' ? targets : async () => targets;
   let stopped = false;
   // Guards against overlapping ticks: if probing every target (each up to a 10s timeout) ever
@@ -350,7 +355,7 @@ export function startMonitor(opts: {
         deadline: states ? started + Math.max(0, intervalSeconds * 1000 - ROUND_RESERVE_MS) : null,
         probeOne: (target) => probe(target, undefined, resolve),
         onObservation: async (obs) => {
-          await store.append(obs);
+          await writeStore.append(obs);
           if (states) note(states, obs);
           console.log(
             `[monitor] ${obs.at} ${obs.target} reachable=${obs.reachable} ` +

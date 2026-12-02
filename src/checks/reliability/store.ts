@@ -24,6 +24,10 @@ export interface Observation {
   // answered 2xx would have carried a body.
   contentType?: string | null;
   contentLength?: string | null;
+  // Tamper-evidence, added by the monitor when chaining is on (chain.ts). Each link's hash covers
+  // the observation body and the previous link's hash, so rewriting any past observation breaks
+  // every later hash. Absent on observations written before chaining was enabled.
+  chain?: { seq: number; prev: string; hash: string };
 }
 
 export interface ObservationStore {

@@ -372,6 +372,8 @@ How to use the result
 - confidence: "history" = backed by accumulated monitoring; "one-shot" = first sighting, a single
   live probe (score may be null). A target queried for the first time is enrolled for ongoing
   monitoring, so confidence improves on subsequent calls.
+  It stays monitored while it keeps asking for payment; one that has not asked for payment in
+  14 days is dropped until it is queried again.
 - Decision rule for agents: before routing USDC to an unfamiliar x402 endpoint, call this first.
   If status is "fail" or the score is low, treat the endpoint as risky.
 

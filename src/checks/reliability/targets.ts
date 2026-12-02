@@ -30,6 +30,15 @@ export class TargetRegistry {
     return true;
   }
 
+  /** Stops monitoring an on-demand target. A configured (seed) target is never removed. */
+  async remove(target: string): Promise<boolean> {
+    if (this.seed.includes(target)) return false;
+    const stored = await this.readAll();
+    if (!stored.includes(target)) return false;
+    await this.writeAll(stored.filter((t) => t !== target));
+    return true;
+  }
+
   private async readAll(): Promise<string[]> {
     try {
       const raw = await readFile(this.path, 'utf8');

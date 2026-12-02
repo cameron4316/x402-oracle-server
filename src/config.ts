@@ -83,6 +83,11 @@ export const CONFIG = {
     .map((s) => s.trim())
     .filter(Boolean),
   monitorIntervalSeconds: Number(process.env.MONITOR_INTERVAL_SECONDS ?? 60),
+  // How many hosts the monitor probes at the same time (targets on one host always go one by one).
+  monitorConcurrency: Number(process.env.MONITOR_CONCURRENCY ?? 4),
+  // A target added by a paid call is dropped if it has not asked for payment for this many days
+  // (checks/reliability/target-lifecycle.ts). 0 turns that off.
+  monitorOnDemandGraceDays: Number(process.env.MONITOR_ONDEMAND_GRACE_DAYS ?? 14),
   observationLog: process.env.OBSERVATION_LOG ?? './data/observations.jsonl',
   // Remote MCP audit log (src/mcp-audit.ts): one line per tool call, rotated to <file>.1 past the cap.
   mcpAuditLog: process.env.MCP_AUDIT_LOG ?? './data/mcp-audit.jsonl',

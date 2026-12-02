@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 import { failHost, pinHost, pinnedDispatcher } from './pinned-fetch.js';
 import type { Observation, ObservationStore } from './store.js';
 import { checkTarget, isOwnAddress, isRefusedAddress } from './target-url.js';
+import { DAY_MS, isExpired, note, reconcile, standing, type TargetStates } from './target-lifecycle.js';
 import { decodePaymentRequiredHeader, summarizeRequirements } from './x402-network.js';
 
 type ProbeMethod = 'GET' | 'POST';
@@ -178,6 +179,81 @@ export async function probe(target: string, timeoutMs = 10_000, resolve: Resolve
   return fallback!;
 }
 
+// Time kept free at the end of a round: a probe that has started can take two timeouts (one per
+// method), and it must be finished before the next round is due.
+const ROUND_RESERVE_MS = 25_000;
+
+const hostnameOf = (target: string): string => {
+  try {
+    return new URL(target).hostname.toLowerCase();
+  } catch {
+    return target;
+  }
+};
+
+/**
+ * One round: every target probed once, a few hosts at a time.
+ *
+ * - Targets on the same host are probed one after another, never together, so several endpoints of
+ *   one operator see the same load from us as before and cannot trip its rate limits.
+ * - Targets go in order of standing (target-lifecycle.ts). A worker always takes the best-placed
+ *   host that is left, so a slow or dead low-standing target can only delay others like it.
+ * - Past the deadline, targets of standing 2 (on demand, never asked for payment) are skipped for
+ *   this round. Every other target is always probed.
+ */
+export async function runRound(
+  targets: readonly string[],
+  opts: {
+    probeOne: (target: string) => Promise<Observation>;
+    onObservation: (obs: Observation) => Promise<void> | void;
+    concurrency?: number;
+    standingOf?: (target: string) => 0 | 1 | 2;
+    deadline?: number | null;
+    now?: () => number;
+  },
+): Promise<{ probed: number; skipped: string[] }> {
+  const { probeOne, onObservation, standingOf = () => 0, deadline = null, now = Date.now } = opts;
+  const workers = Math.max(1, Math.min(16, Math.floor(opts.concurrency ?? 1) || 1));
+  const ordered = [...targets].sort((a, b) => standingOf(a) - standingOf(b)); // stable: list order within a standing
+  const byHost = new Map<string, string[]>();
+  for (const target of ordered) {
+    const host = hostnameOf(target);
+    const chain = byHost.get(host);
+    if (chain) chain.push(target);
+    else byHost.set(host, [target]);
+  }
+  const queue = [...byHost.values()]; // hosts in order of their best-placed target
+  const skipped: string[] = [];
+  let probed = 0;
+  const work = async () => {
+    for (let chain = queue.shift(); chain; chain = queue.shift()) {
+      for (const target of chain) {
+        if (deadline !== null && standingOf(target) === 2 && now() > deadline) {
+          skipped.push(target);
+          continue;
+        }
+        const obs = await probeOne(target);
+        probed++;
+        await onObservation(obs);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(workers, queue.length) }, work));
+  return { probed, skipped };
+}
+
+/** How the monitor decides which on-demand targets stay (target-lifecycle.ts). Optional: tests and simple uses leave it out. */
+export interface MonitorLifecycle {
+  /** Configured targets: always kept. */
+  seeds: ReadonlySet<string>;
+  /** An on-demand target that has not asked for payment for this many days is dropped. 0 or less turns that off. */
+  graceDays: number;
+  load: () => Promise<TargetStates | null>;
+  save: (states: TargetStates) => Promise<void>;
+  /** Takes a target off the monitored list. */
+  remove: (target: string) => Promise<unknown>;
+}
+
 // Runs forever: probe every target on an interval and append each observation.
 // `targets` may be a static list or an async getter re-invoked each tick — the latter lets the
 // target set grow at runtime (e.g. targets enrolled on-demand by the paid check) without the
@@ -188,8 +264,11 @@ export function startMonitor(opts: {
   store: ObservationStore;
   /** DNS resolver for probes (tests pass a fake one; production uses the system resolver). */
   resolve?: Resolver;
+  /** How many hosts are probed at the same time. Default 1: one target after another. */
+  concurrency?: number;
+  lifecycle?: MonitorLifecycle;
 }): () => void {
-  const { targets, intervalSeconds, store, resolve = systemResolver } = opts;
+  const { targets, intervalSeconds, store, resolve = systemResolver, concurrency = 1, lifecycle } = opts;
   const getTargets = typeof targets === 'function' ? targets : async () => targets;
   let stopped = false;
   // Guards against overlapping ticks: if probing every target (each up to a 10s timeout) ever
@@ -204,23 +283,59 @@ export function startMonitor(opts: {
     }
     ticking = true;
     try {
+      const started = Date.now();
       const all = await getTargets();
       // Never probe a target the rules refuse (target-url.ts), even if one got into the list.
-      const currentTargets = all.filter((t) => checkTarget(t).ok);
+      let currentTargets = all.filter((t) => checkTarget(t).ok);
       if (currentTargets.length < all.length) {
         console.warn(`[monitor] skipping ${all.length - currentTargets.length} refused target(s)`);
       }
+
+      // Which on-demand targets have stopped earning their place (target-lifecycle.ts).
+      let states: TargetStates | null = null;
+      if (lifecycle) {
+        states = reconcile(await lifecycle.load(), currentTargets, lifecycle.seeds, started);
+        const graceMs = lifecycle.graceDays * DAY_MS;
+        const expired = currentTargets.filter((t) => isExpired(states![t], started, graceMs));
+        for (const target of expired) {
+          try {
+            await lifecycle.remove(target);
+            const s = states[target];
+            console.warn(
+              `[monitor] no longer monitoring ${target}: added on demand ${s.firstSeen}, ` +
+                (s.lastAskedForPayment ? `last asked for payment ${s.lastAskedForPayment}` : 'never asked for payment') +
+                `, limit ${lifecycle.graceDays} days.`,
+            );
+            delete states[target];
+          } catch (err) {
+            console.error(`[monitor] could not remove ${target}:`, err);
+          }
+        }
+        const gone = new Set(expired);
+        currentTargets = currentTargets.filter((t) => !gone.has(t));
+      }
+
       if (currentTargets.length === 0) {
         console.warn('[monitor] no targets configured — nothing to observe yet.');
       }
-      for (const target of currentTargets) {
-        const obs = await probe(target, undefined, resolve);
-        await store.append(obs);
-        console.log(
-          `[monitor] ${obs.at} ${target} reachable=${obs.reachable} ` +
-            `status=${obs.httpStatus ?? '-'} latency=${obs.latencyMs ?? '-'}ms`,
-        );
+      const { skipped } = await runRound(currentTargets, {
+        concurrency,
+        standingOf: (t) => (states ? standing(states[t]) : 0),
+        deadline: states ? started + Math.max(0, intervalSeconds * 1000 - ROUND_RESERVE_MS) : null,
+        probeOne: (target) => probe(target, undefined, resolve),
+        onObservation: async (obs) => {
+          await store.append(obs);
+          if (states) note(states, obs);
+          console.log(
+            `[monitor] ${obs.at} ${obs.target} reachable=${obs.reachable} ` +
+              `status=${obs.httpStatus ?? '-'} latency=${obs.latencyMs ?? '-'}ms`,
+          );
+        },
+      });
+      if (skipped.length > 0) {
+        console.warn(`[monitor] round out of time: skipped ${skipped.length} on-demand target(s) that have never asked for payment.`);
       }
+      if (lifecycle && states) await lifecycle.save(states).catch((err) => console.error('[monitor] could not save target state:', err));
     } finally {
       ticking = false;
     }

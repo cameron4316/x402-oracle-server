@@ -70,6 +70,8 @@ export async function reliabilityBatch(rawTargets: unknown[], windowHours: numbe
       });
       continue;
     }
+    // It has history, but the monitor may have dropped it since (target-lifecycle.ts): put it back.
+    if (!obs[obs.length - 1].error?.startsWith('refused:')) await reliabilityTargetRegistry.enroll(target);
     const summary = summarize(obs, window.hours);
     results.push({
       target,

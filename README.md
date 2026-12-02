@@ -149,6 +149,9 @@ and is enrolled for monitoring). Every call is recorded in an audit log with its
 or the quote offered when no payment was made; payment payloads and URL query strings are never
 logged.
 
+A target added this way stays monitored while it behaves like an x402 endpoint. One that has not
+asked for payment once in 14 days is dropped from monitoring; asking about it again puts it back.
+
 Targets must be public http(s) URLs. Private, loopback, link-local and reserved addresses, internal
 host names and URLs with credentials are refused before any payment, on the HTTP API and both MCP
 servers. When probing, every redirect hop is checked, host names are resolved first, and the

@@ -273,6 +273,24 @@ test('a batch still scores a target that has history, whatever its name resolves
   }
 });
 
+test('asking about a target that has history but is no longer monitored puts it back on the list', async () => {
+  const target = 'https://history.example.org/dropped-then-asked';
+  seedHistory(target, 12);
+  assert.ok(!readEnrolled().includes(target));
+  const fetchMock = mockFetch(402);
+  const result = await reliabilityCheck.run(target);
+  fetchMock.restore();
+  assert.equal(result.detail.confidence, 'history');
+  assert.equal(fetchMock.callCount(), 0, 'history is enough: no live probe');
+  assert.ok(readEnrolled().includes(target), 'expected the target to be monitored again');
+
+  // But not one whose latest observation was a refusal.
+  const refusedTarget = 'http://history.example.org/refused-last';
+  seedHistory(refusedTarget, 3, { reachable: false, httpStatus: null, demandedPayment: false, latencyMs: null, error: 'refused: host resolves to a private or reserved address' });
+  await reliabilityCheck.run(refusedTarget);
+  assert.ok(!readEnrolled().includes(refusedTarget));
+});
+
 test('windowHours: 168 and 720 read older history that the default 24 h window leaves out', async () => {
   const target = 'https://history.example/windows';
   const day = 24 * 3600 * 1000;

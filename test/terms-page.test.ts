@@ -32,7 +32,7 @@ test('the terms page states its version, the key honest points, and loads nothin
 
 test('the plain-text terms carry the same version and headings', () => {
   const text = termsText();
-  assert.match(text, new RegExp(`Version ${TERMS_VERSION.replace(/[()]/g, '\\$&')}`));
+  assert.ok(text.includes(`Version ${TERMS_VERSION}`)); // exact substring: no regex to escape
   assert.match(text, /WHAT A SCORE IS, AND IS NOT/);
   assert.match(text, /NO WARRANTY/);
   assert.ok(!text.includes('<')); // genuinely plain text

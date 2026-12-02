@@ -1,0 +1,66 @@
+// Does an x402 endpoint serve its paid GET route to an unpaid HEAD request?
+//
+// This is the bug that was fixed in Hosannaith itself (a HEAD request answered by the GET handler,
+// past a payment gate that did not treat HEAD as GET). Many x402 sellers run the same web frameworks
+// and payment middleware, so the same gap is likely elsewhere. This classifies one GET and one HEAD
+// observation of the same target; the sweep that collects them is scripts/head-audit.ts.
+//
+// What a flag does and does NOT mean:
+//   - It means: the GET route answered 402 (asking for payment), but a HEAD to the same URL was
+//     answered 2xx instead of asking for payment.
+//   - It does NOT by itself mean money was lost. A HEAD response has no body, so a score or payload
+//     is only actually served if the operator's handler does work before the framework drops the
+//     body. Whether it does is not observable from outside. So a flag is a question to the operator,
+//     never an accusation.
+import type { Observation } from './store.js';
+
+export type HeadVerdict =
+  | 'asks-payment' // HEAD also answered 402: no bypass
+  | 'served-unpaid' // GET 402 but HEAD 2xx: the flag
+  | 'method-rejected' // HEAD answered 405 (or 501): handled deliberately
+  | 'not-gated' // GET did not answer 402: this check does not apply (may be POST-gated, or not x402)
+  | 'inconclusive'; // could not tell (unreachable, redirect, 4xx/5xx other than above)
+
+export interface HeadAuditResult {
+  target: string;
+  getStatus: number | null;
+  headStatus: number | null; // null when HEAD was not attempted (GET was not 402)
+  verdict: HeadVerdict;
+  note?: string;
+}
+
+const is2xx = (s: number | null): boolean => s !== null && s >= 200 && s < 300;
+
+/**
+ * Verdict for a target from its unpaid GET and (when GET was 402) HEAD observations.
+ * `head` is null when the sweep did not send a HEAD because GET was not a 402.
+ */
+export function classifyHeadAudit(target: string, get: Observation, head: Observation | null): HeadAuditResult {
+  const getStatus = get.reachable ? get.httpStatus : null;
+  if (!get.reachable) {
+    return { target, getStatus: null, headStatus: null, verdict: 'inconclusive', note: `GET ${get.error ?? 'unreachable'}` };
+  }
+  if (get.httpStatus !== 402) {
+    return { target, getStatus, headStatus: null, verdict: 'not-gated', note: 'GET did not ask for payment' };
+  }
+  if (!head) {
+    return { target, getStatus, headStatus: null, verdict: 'inconclusive', note: 'HEAD not attempted' };
+  }
+  const headStatus = head.reachable ? head.httpStatus : null;
+  if (!head.reachable) {
+    return { target, getStatus, headStatus: null, verdict: 'inconclusive', note: `HEAD ${head.error ?? 'unreachable'}` };
+  }
+  if (head.httpStatus === 402) return { target, getStatus, headStatus, verdict: 'asks-payment' };
+  if (is2xx(head.httpStatus)) return { target, getStatus, headStatus, verdict: 'served-unpaid' };
+  if (head.httpStatus === 405 || head.httpStatus === 501) return { target, getStatus, headStatus, verdict: 'method-rejected' };
+  return { target, getStatus, headStatus, verdict: 'inconclusive', note: `HEAD answered ${head.httpStatus}` };
+}
+
+export const HEAD_VERDICTS: readonly HeadVerdict[] = ['served-unpaid', 'asks-payment', 'method-rejected', 'not-gated', 'inconclusive'];
+
+/** A one-line human summary of a set of results, flagged verdicts first. */
+export function summarizeHeadAudit(results: readonly HeadAuditResult[]): string {
+  const counts = new Map<HeadVerdict, number>();
+  for (const r of results) counts.set(r.verdict, (counts.get(r.verdict) ?? 0) + 1);
+  return HEAD_VERDICTS.map((v) => `${counts.get(v) ?? 0} ${v}`).join(', ');
+}

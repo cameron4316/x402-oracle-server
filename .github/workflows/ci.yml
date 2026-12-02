@@ -79,6 +79,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
+          # The newest Node 24 release, not the one the runner happens to have cached: the server
+          # gets new releases from its package manager, so this job should meet them first.
+          check-latest: true
+      - run: node --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - name: HTTP smoke test (testnet config, unpaid)

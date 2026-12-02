@@ -21,6 +21,7 @@ import { attest, attestBatch } from './attest/sign.js';
 import { REPORT_ID_PATTERN } from './attest/report.js';
 import { securityTxt } from './security-txt.js';
 import { REPORT_PAGE_HEADERS, reportIndexPage, reportPage } from './report-page.js';
+import { isExactRoute } from './paid-route-guard.js';
 import { pinnedDispatcher } from './checks/reliability/pinned-fetch.js';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -41,7 +42,7 @@ console.log(signer ? `[attest] signing results with key ${signer.kid}` : '[attes
 const app = new Hono();
 
 // Our own error bodies are RFC 9457 Problem Details (application/problem+json).
-function problemResponse(c: Context, status: 400 | 404 | 500, detail?: string) {
+function problemResponse(c: Context, status: 400 | 404 | 405 | 500, detail?: string) {
   return c.body(JSON.stringify(problem(status, detail)), status, { 'Content-Type': PROBLEM_CONTENT_TYPE });
 }
 
@@ -62,7 +63,18 @@ app.notFound((c) => problemResponse(c, 404, `No route for ${c.req.method} ${c.re
 // checks/reliability/target-url.ts) are rejected BEFORE the payment gate, so nobody pays for them.
 // A request with no target at all still gets the 402, so discovery crawlers that call the bare
 // resource URL keep seeing the payment requirements.
+//
+// Before anything else: only the exact method and path the payment gate is configured for may go
+// further (see paid-route-guard.ts). The router also sends HEAD requests here, and the gate does not
+// treat HEAD as GET, so without this a HEAD request ran the paid check unpaid.
+function refuseOffRoute(c: Context, method: 'GET' | 'POST', path: string) {
+  if (isExactRoute(c.req.method, c.req.url, method, path)) return null;
+  c.header('Allow', method);
+  return problemResponse(c, 405, `Use ${method} ${path}.`);
+}
 app.get('/reliability', async (c, next) => {
+  const off = refuseOffRoute(c, 'GET', '/reliability');
+  if (off) return off;
   const target = c.req.query('target');
   if (target !== undefined) {
     const checked = checkTarget(target);
@@ -79,6 +91,8 @@ app.get('/reliability', async (c, next) => {
 // middleware settles only responses below 400.
 const PRECHECK_MAX_BYTES = 256 * 1024;
 app.post('/reliability/batch', async (c, next) => {
+  const off = refuseOffRoute(c, 'POST', '/reliability/batch');
+  if (off) return off;
   const length = Number(c.req.header('content-length') ?? NaN);
   if (Number.isFinite(length) && length > 0 && length <= PRECHECK_MAX_BYTES) {
     let targets: unknown;
@@ -105,6 +119,9 @@ app.use(paymentMiddleware(routes, server));
 
 // --- Paid handler: reliability score for a target endpoint ---
 app.get('/reliability', async (c) => {
+  // Checked again here, so the paid work never depends on the order of the handlers above.
+  const off = refuseOffRoute(c, 'GET', '/reliability');
+  if (off) return off;
   const target = c.req.query('target');
   if (!target) {
     return problemResponse(c, 400, 'Missing required query param: target');
@@ -123,6 +140,8 @@ app.get('/reliability', async (c) => {
 // status below 400. So a 400 here (a malformed body, or targets we will not probe, in a request the
 // pre-payment check above did not get to read) costs the caller nothing.
 app.post('/reliability/batch', async (c) => {
+  const off = refuseOffRoute(c, 'POST', '/reliability/batch');
+  if (off) return off;
   let body: unknown;
   try {
     body = await c.req.json();

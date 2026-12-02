@@ -67,7 +67,9 @@ export function stripTarget(raw: unknown): string {
   }
 }
 
-export class AuditLog {
+// Generic over the record type so the HTTP paid-call log (paid-call-log.ts) uses the same bounded,
+// serialized writer.
+export class AuditLog<R = AuditRecord> {
   private queue: Promise<void> = Promise.resolve();
   private readonly path: string;
   private readonly maxBytes: number;
@@ -80,7 +82,7 @@ export class AuditLog {
   }
 
   /** Queues one line. Writes are serialized, so lines never interleave and rotation is safe. */
-  write(record: AuditRecord): void {
+  write(record: R): void {
     const line = JSON.stringify(record) + '\n';
     this.queue = this.queue
       .then(async () => {

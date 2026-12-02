@@ -22,6 +22,8 @@ import { REPORT_ID_PATTERN } from './attest/report.js';
 import { securityTxt } from './security-txt.js';
 import { REPORT_PAGE_HEADERS, reportIndexPage, reportPage } from './report-page.js';
 import { isExactRoute } from './paid-route-guard.js';
+import { AuditLog } from './mcp-audit.js';
+import { describePaidCall, isPaidArea, type PaidCallRecord } from './paid-call-log.js';
 import { pinnedDispatcher } from './checks/reliability/pinned-fetch.js';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +60,36 @@ app.onError((err, c) => {
   return problemResponse(c, 500);
 });
 app.notFound((c) => problemResponse(c, 404, `No route for ${c.req.method} ${c.req.path}`));
+
+// First of all, around everything else: record every request to the paid routes, and raise the alarm
+// if one is ever answered below 400 without a successful settlement (see paid-call-log.ts). It only
+// reads the finished response; it never changes one, and a failure to log never fails a request.
+const paidCalls = new AuditLog<PaidCallRecord>(CONFIG.paidCallLog, CONFIG.paidCallLogMaxBytes, (err) => console.error('[paid-calls] write failed:', err));
+app.use(async (c, next) => {
+  if (!isPaidArea(c.req.url)) return next();
+  const started = Date.now();
+  try {
+    await next();
+  } finally {
+    try {
+      const record = describePaidCall({
+        now: Date.now(),
+        started,
+        method: c.req.method,
+        url: c.req.url,
+        status: c.res.status,
+        paymentHeader: c.req.header('payment-signature') ?? c.req.header('x-payment'),
+        settlementHeader: c.res.headers.get('payment-response') ?? c.res.headers.get('x-payment-response'),
+      });
+      paidCalls.write(record);
+      if (record.served_unpaid) {
+        console.error(`[paid-calls] SERVED WITHOUT SETTLEMENT: ${record.method} ${record.path} answered ${record.status}. This must never happen; see data/paid-calls.jsonl.`);
+      }
+    } catch (err) {
+      console.error('[paid-calls] could not record a request:', err);
+    }
+  }
+});
 
 // Targets we will not probe (not http(s), too long, credentials, private or reserved addresses: see
 // checks/reliability/target-url.ts) are rejected BEFORE the payment gate, so nobody pays for them.

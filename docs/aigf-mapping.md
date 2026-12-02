@@ -62,7 +62,7 @@ monitoring. This table is what Hosannaith gives that review.
 | Section 1: SLA for security, data handling and availability | No terms of service or SLA are published yet. | No | |
 | Section 2: mutual authentication | Not offered. | No | |
 | Section 2: API keys, OAuth, access tokens | None exist, by design. There are no accounts. Access to the paid tools is by x402 payment, so there is no Hosannaith credential for you to store, rotate or leak. | Yes (by design) | `/llms.txt`, `/.well-known/x402` |
-| Section 2: communication audit logs | The MCP server writes one line per tool call: time, tool, target without its query string, whether it was paid, the outcome, the result's status and score, the settlement receipt (which includes the payer address) or the quote offered, the duration, and up to 200 characters of any error text. It never logs payment payloads or result bodies. The log rotates by size and keeps one older file, so it holds at most about twice its size limit (20 MiB by default). It is a plain file, not tamper-evident. | Partly | `src/mcp-audit.ts` |
+| Section 2: communication audit logs | The MCP server writes one line per tool call: time, tool, target without its query string, whether it was paid, the outcome, the result's status and score, the settlement receipt (which includes the payer address) or the quote offered, the duration, and up to 200 characters of any error text. It never logs payment payloads or result bodies. The HTTP API writes one line per request to its paid routes, paid or not: time, method, path, status, whether a payment was presented, the settlement receipt, the target without its query string, and the duration. It does not log the caller's network address, and it reports at once if a paid route is ever answered without a settlement. Each log rotates by size and keeps one older file, so it holds at most about twice its size limit (20 MiB by default). They are plain files, not tamper-evident. | Partly | `src/mcp-audit.ts`, `src/paid-call-log.ts` |
 | Section 3: cryptographic signatures on data from the server | Every result is signed (ES256 over RFC 8785 canonical JSON), and every batch as a whole. Public keys, retired keys and revoked keys are published and also committed to the repository. | Yes | [docs/attestation.md](attestation.md), `/.well-known/hosannaith-keys.json`, `attest/jwks-history.json` |
 | Section 3: schema validation of data from the server | JSON Schemas for every response shape and an OpenAPI 3.1 description are published. | Yes | `/schema/check-result.json`, `/schema/batch-result.json`, `/openapi.json` |
 | Section 3: data versioning | The signed body carries `spec_version` (semantic versioning). | Yes | [docs/attestation.md](attestation.md) |
@@ -144,7 +144,7 @@ control: recording why its agents did what they did. Hosannaith helps with the r
 | Section 5: evidence export | Signed, dated public reports are published as JSON and committed to this repository. | `/reports/<id>.json`, `public-reports/` |
 
 Not covered: the agent's reasoning, context and tool choices, which only the firm's system can
-record. Hosannaith's own logs (observations and the MCP call log) are plain append-only files. They
+record. Hosannaith's own logs (observations, the MCP call log and the HTTP paid-call log) are plain append-only files. They
 are not hash-chained or anchored to an external log, so the history behind a score is asserted by
 the operator, not independently auditable. Revoking a key also invalidates the genuine results it
 signed earlier.

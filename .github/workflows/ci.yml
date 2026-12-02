@@ -44,6 +44,11 @@ jobs:
           pnpm start > "$RUNNER_TEMP/server.log" 2>&1 &
           for i in $(seq 1 30); do curl -sf http://localhost:4021/health > /dev/null && break; sleep 1; done
           node scripts/smoke-free-routes.mjs http://localhost:4021 || { echo '--- server log ---'; cat "$RUNNER_TEMP/server.log"; exit 1; }
+          # The server's own alarm for a paid route answered without settlement must not have fired,
+          # and every request the smoke test made to the paid routes must be in the paid-call log.
+          if grep -q 'SERVED WITHOUT SETTLEMENT' "$RUNNER_TEMP/server.log"; then echo 'a paid route was served without settlement'; cat "$RUNNER_TEMP/server.log"; exit 1; fi
+          test "$(wc -l < data/paid-calls.jsonl)" -ge 20 || { echo 'paid-call log is missing entries'; cat data/paid-calls.jsonl; exit 1; }
+          if grep -q '"served_unpaid"' data/paid-calls.jsonl; then echo 'the paid-call log has a served_unpaid entry'; grep '"served_unpaid"' data/paid-calls.jsonl; exit 1; fi
       # With a signing key that is NOT published in attest/jwks-history.json, the API must refuse to
       # start rather than issue signatures nobody can verify.
       - name: Refuses to start with an unpublished signing key
@@ -92,6 +97,11 @@ jobs:
           pnpm start > "$RUNNER_TEMP/server.log" 2>&1 &
           for i in $(seq 1 30); do curl -sf http://localhost:4021/health > /dev/null && break; sleep 1; done
           node scripts/smoke-free-routes.mjs http://localhost:4021 || { echo '--- server log ---'; cat "$RUNNER_TEMP/server.log"; exit 1; }
+          # The server's own alarm for a paid route answered without settlement must not have fired,
+          # and every request the smoke test made to the paid routes must be in the paid-call log.
+          if grep -q 'SERVED WITHOUT SETTLEMENT' "$RUNNER_TEMP/server.log"; then echo 'a paid route was served without settlement'; cat "$RUNNER_TEMP/server.log"; exit 1; fi
+          test "$(wc -l < data/paid-calls.jsonl)" -ge 20 || { echo 'paid-call log is missing entries'; cat data/paid-calls.jsonl; exit 1; }
+          if grep -q '"served_unpaid"' data/paid-calls.jsonl; then echo 'the paid-call log has a served_unpaid entry'; grep '"served_unpaid"' data/paid-calls.jsonl; exit 1; fi
 
   sdk:
     name: hosannaith-client (typecheck, licenses)

@@ -105,7 +105,14 @@ async function paymentRequirements(res: Response) {
   };
 }
 
-async function probeOnce(target: string, method: string, timeoutMs: number, resolve: Resolver, dispatcher: object): Promise<Observation> {
+async function probeOnce(
+  target: string,
+  method: ProbeMethod | 'HEAD',
+  timeoutMs: number,
+  resolve: Resolver,
+  dispatcher: object,
+  captureHeaders = false,
+): Promise<Observation> {
   const at = new Date().toISOString();
   // Latency counts only time spent in fetch (every hop), not our own DNS checks, so it stays
   // comparable with observations recorded before redirects were followed by hand.
@@ -113,7 +120,7 @@ async function probeOnce(target: string, method: string, timeoutMs: number, reso
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let url = target;
-  let currentMethod: string = method;
+  let currentMethod: ProbeMethod | 'HEAD' = method;
   let redirects = 0;
   try {
     for (;;) {
@@ -134,6 +141,12 @@ async function probeOnce(target: string, method: string, timeoutMs: number, reso
         continue;
       }
       const extra = res.status === 402 ? await paymentRequirements(res) : {};
+      // Only the read-only HEAD-bypass audit asks for these (head-audit.ts): they let an operator
+      // judge whether a HEAD that answered 2xx would have carried a body. The monitor never captures
+      // them, so a monitor observation's shape is unchanged.
+      const captured = captureHeaders
+        ? { contentType: res.headers.get('content-type'), contentLength: res.headers.get('content-length') }
+        : {};
       void res.body?.cancel().catch(() => {});
       return {
         target,
@@ -143,6 +156,7 @@ async function probeOnce(target: string, method: string, timeoutMs: number, reso
         demandedPayment: res.status === 402,
         latencyMs,
         ...extra,
+        ...captured,
         ...(redirects > 0 ? { redirects } : {}),
       };
     }
@@ -182,8 +196,13 @@ export async function probe(target: string, timeoutMs = 10_000, resolve: Resolve
 // One unpaid probe with a single, caller-chosen method (e.g. HEAD), through the same pinned-address
 // safety as probe(). For read-only diagnostics such as the HEAD-bypass audit (head-audit.ts), never
 // the monitor's own rounds. Writes nothing; records nothing.
-export async function probeMethod(target: string, method: string, timeoutMs = 10_000, resolve: Resolver = systemResolver): Promise<Observation> {
-  return probeOnce(target, method, timeoutMs, resolve, await pinnedDispatcher());
+export async function probeMethod(
+  target: string,
+  method: 'GET' | 'HEAD',
+  timeoutMs = 10_000,
+  resolve: Resolver = systemResolver,
+): Promise<Observation> {
+  return probeOnce(target, method, timeoutMs, resolve, await pinnedDispatcher(), true);
 }
 
 // Time kept free at the end of a round: a probe that has started can take two timeouts (one per

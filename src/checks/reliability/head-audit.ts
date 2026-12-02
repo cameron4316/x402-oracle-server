@@ -26,6 +26,12 @@ export interface HeadAuditResult {
   getStatus: number | null;
   headStatus: number | null; // null when HEAD was not attempted (GET was not 402)
   verdict: HeadVerdict;
+  // From the HEAD response, when one was reached without a redirect. A HEAD has no body, so these
+  // are the only evidence of whether the handler did paid work before the framework dropped it:
+  // content-length: 0 (or a body-less content-type) points to nothing served; a sizeable length or
+  // a JSON content-type points the other way. Diagnostic only — never conclusive on their own.
+  headContentType?: string | null;
+  headContentLength?: string | null;
   note?: string;
 }
 
@@ -50,10 +56,17 @@ export function classifyHeadAudit(target: string, get: Observation, head: Observ
   if (!head.reachable) {
     return { target, getStatus, headStatus: null, verdict: 'inconclusive', note: `HEAD ${head.error ?? 'unreachable'}` };
   }
-  if (head.httpStatus === 402) return { target, getStatus, headStatus, verdict: 'asks-payment' };
-  if (is2xx(head.httpStatus)) return { target, getStatus, headStatus, verdict: 'served-unpaid' };
-  if (head.httpStatus === 405 || head.httpStatus === 501) return { target, getStatus, headStatus, verdict: 'method-rejected' };
-  return { target, getStatus, headStatus, verdict: 'inconclusive', note: `HEAD answered ${head.httpStatus}` };
+  // A HEAD that followed a redirect is no longer a clean HEAD-vs-GET comparison: the probe follows
+  // 303 by downgrading HEAD to GET (monitor.ts), and any redirect means the final response came from
+  // a different URL than the gated one. A 2xx here would not be a bypass, so refuse to judge it.
+  const headHeaders = { headContentType: head.contentType ?? null, headContentLength: head.contentLength ?? null };
+  if (head.redirects && head.redirects > 0) {
+    return { target, getStatus, headStatus, verdict: 'inconclusive', ...headHeaders, note: `HEAD followed ${head.redirects} redirect(s); not comparable` };
+  }
+  if (head.httpStatus === 402) return { target, getStatus, headStatus, ...headHeaders, verdict: 'asks-payment' };
+  if (is2xx(head.httpStatus)) return { target, getStatus, headStatus, ...headHeaders, verdict: 'served-unpaid' };
+  if (head.httpStatus === 405 || head.httpStatus === 501) return { target, getStatus, headStatus, ...headHeaders, verdict: 'method-rejected' };
+  return { target, getStatus, headStatus, ...headHeaders, verdict: 'inconclusive', note: `HEAD answered ${head.httpStatus}` };
 }
 
 export const HEAD_VERDICTS: readonly HeadVerdict[] = ['served-unpaid', 'asks-payment', 'method-rejected', 'not-gated', 'inconclusive'];

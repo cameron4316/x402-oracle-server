@@ -33,6 +33,21 @@ test('HEAD 405 or 501 is a deliberate rejection, not a bypass', () => {
   assert.equal(classifyHeadAudit('t', obs({}), obs({ httpStatus: 501, demandedPayment: false })).verdict, 'method-rejected');
 });
 
+test('a HEAD that followed a redirect is inconclusive, never a flag', () => {
+  // The probe downgrades a 303 HEAD to GET and any redirect lands on a different URL than the gated
+  // one, so a 2xx after redirects is not a bypass.
+  const r = classifyHeadAudit('t', obs({}), obs({ httpStatus: 200, demandedPayment: false, redirects: 1 }));
+  assert.equal(r.verdict, 'inconclusive');
+  assert.match(r.note ?? '', /redirect/);
+});
+
+test('served-unpaid records the HEAD content-type and length for the operator', () => {
+  const r = classifyHeadAudit('t', obs({}), obs({ httpStatus: 200, demandedPayment: false, contentType: 'application/json', contentLength: '512' }));
+  assert.equal(r.verdict, 'served-unpaid');
+  assert.equal(r.headContentType, 'application/json');
+  assert.equal(r.headContentLength, '512');
+});
+
 test('anything else about HEAD is inconclusive, never a flag', () => {
   for (const status of [301, 400, 401, 403, 404, 429, 500, 503]) {
     assert.equal(classifyHeadAudit('t', obs({}), obs({ httpStatus: status, demandedPayment: false })).verdict, 'inconclusive', `HEAD ${status}`);
@@ -70,6 +85,10 @@ function fakeFetch(byMethod: Record<string, number>) {
     methods.push(method);
     const status = byMethod[method] ?? 404;
     const headers: Record<string, string> = status === 402 ? { 'payment-required': Buffer.from(JSON.stringify({ x402Version: 2, accepts: [] })).toString('base64') } : {};
+    if (status >= 200 && status < 300) {
+      headers['content-type'] = 'application/json';
+      headers['content-length'] = '512';
+    }
     return new Response(null, { status, headers });
   }) as typeof fetch;
   return { methods, restore: () => (globalThis.fetch = original) };
@@ -84,7 +103,11 @@ test('probeMethod sends a real HEAD, and a 200-on-HEAD over a 402-on-GET is flag
     assert.deepEqual(f.methods, ['GET', 'HEAD'], 'a GET then a HEAD were actually sent');
     assert.equal(get.httpStatus, 402);
     assert.equal(head.httpStatus, 200);
-    assert.equal(classifyHeadAudit(target, get, head).verdict, 'served-unpaid');
+    assert.equal(head.contentType, 'application/json', 'probeMethod captured the HEAD content-type');
+    assert.equal(head.contentLength, '512', 'probeMethod captured the HEAD content-length');
+    const r = classifyHeadAudit(target, get, head);
+    assert.equal(r.verdict, 'served-unpaid');
+    assert.equal(r.headContentLength, '512');
   } finally {
     f.restore();
   }

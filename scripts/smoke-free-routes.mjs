@@ -175,6 +175,20 @@ await check('GET /reports/no-such-report -> 404 Problem Details', async () => {
   await expectProblem(await get('/reports/no-such-report'), 404);
 });
 
+await check('GET /chain/<date>.json -> JSON digest, or 404 Problem Details when absent', async () => {
+  // In CI no digest has been produced, so the route is wired and 404s cleanly. On the droplet,
+  // once scripts/chain-digest.ts has run, /chain/latest.json serves the signed digest.
+  const latest = await get('/chain/latest.json');
+  if (latest.status === 200) {
+    expect(ctype(latest) === 'application/json', `content-type ${ctype(latest)}`);
+    const d = await latest.json();
+    expect(d.type === 'hosannaith.observation-chain-digest' && d.signature, 'not a signed chain digest');
+  } else {
+    await expectProblem(latest, 404);
+  }
+  await expectProblem(await get('/chain/2020-01-01.json'), 404);
+});
+
 await check('GET /no-such-route -> 404 Problem Details', async () => {
   await expectProblem(await get('/no-such-route'), 404);
 });

@@ -200,6 +200,13 @@ scored live when someone pays to check it — is written to a separate `oneshot-
 and is deliberately not part of the chain, so the monitor stays the single writer of the chained
 log. Chaining is on by default; `CHAIN_OBSERVATIONS=0` turns it off.
 
+A **signed daily digest** commits to the chain head: `scripts/chain-digest.ts` signs the current
+`{ seq, hash }` with the oracle key and the API serves it at `/chain/latest.json` and
+`/chain/<YYYY-MM-DD>.json`. Record a digest and you can later confirm the same seq still has the same
+hash — so the history up to there was not rewritten after the digest was signed. Check a digest
+against the log with `scripts/verify-chain.ts --digest <file>` (it verifies the signature against the
+published keys and the committed head against the chain).
+
 ---
 
 ## For developers

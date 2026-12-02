@@ -1,7 +1,7 @@
 // Walk the observation log and check the tamper-evident chain (chain.ts). Read-only; streams the
 // log line by line, so it is safe on a large file.
 //
-//   node_modules/.bin/tsx scripts/verify-chain.ts [--log data/observations.jsonl] [--head]
+//   node_modules/.bin/tsx scripts/verify-chain.ts [--log data/observations.jsonl] [--head] [--digest <file>]
 //
 // Prints whether the chain is intact, how many links were checked, the first and last seq, and the
 // head hash. If the chain is broken it prints EVERY break it found (where and why), not just the
@@ -10,10 +10,17 @@
 // --head prints just the verified head as `seq <n> hash <h>` (for seeding or comparing a signed
 // chain digest). It exits 0 only when the chain is intact and has a head; otherwise it says so on
 // stderr and exits 1, so a digest is never made from a broken or empty chain.
-import { createReadStream } from 'node:fs';
+//
+// With --digest <file> (a signed chain-digest.json), it also verifies the digest's signature against
+// the published keys and confirms the chain still has the digest's committed { seq, hash } — i.e. the
+// history up to that seq was not rewritten after the digest was signed. Exit 1 if that check fails.
+import { createReadStream, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { Observation } from '../src/checks/reliability/store.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
+import { digestHead, matchDigestHead } from '../src/checks/reliability/chain-digest.js';
+import { loadKeyHistory, publishedKeySet } from '../src/attest/keyset.js';
+import { verifyAttestation } from '../src/attest/verify.js';
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -21,6 +28,24 @@ function arg(name: string, fallback: string): string {
 }
 const logPath = arg('log', './data/observations.jsonl');
 const headOnly = process.argv.includes('--head');
+const digestPath = process.argv.indexOf('--digest') >= 0 ? arg('digest', '') : null;
+
+let digest: unknown = null;
+let digestSeq: number | null = null;
+if (digestPath) {
+  try {
+    digest = JSON.parse(readFileSync(digestPath, 'utf8'));
+  } catch (err) {
+    console.error(`cannot read digest ${digestPath}: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+  const head = digestHead(digest);
+  if (!head) {
+    console.error(`${digestPath} is not a chain digest.`);
+    process.exit(1);
+  }
+  digestSeq = head.seq;
+}
 
 let stream;
 try {
@@ -37,6 +62,7 @@ stream.on('error', (err) => {
 const verifier = new ChainVerifier();
 let lines = 0;
 let malformed = 0;
+let hashAtDigestSeq: string | undefined;
 for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
   if (!line.trim()) continue;
   lines++;
@@ -48,6 +74,7 @@ for await (const line of createInterface({ input: stream, crlfDelay: Infinity })
     continue; // a malformed JSON line is not a chain record; the verifier is not fed it
   }
   verifier.push(record);
+  if (digestSeq !== null && record.chain && record.chain.seq === digestSeq) hashAtDigestSeq = record.chain.hash;
 }
 
 const v = verifier.result();
@@ -67,12 +94,34 @@ if (v.chained === 0 && v.ok) {
   console.log(`No chained observations in ${logPath} (${lines} line(s)). The chain begins once the monitor runs with chaining on.`);
   process.exit(0);
 }
-if (v.ok) {
-  console.log(`Chain intact: ${v.chained} link(s), seq ${v.firstSeq}..${v.head!.seq}.`);
-  console.log(`Head: seq ${v.head!.seq}, hash ${v.head!.hash}`);
-  process.exit(0);
+if (!v.ok) {
+  console.error(`Chain BROKEN: ${v.breaks.length} break(s), ${v.chained} link(s) verified across the intact segments.`);
+  for (const b of v.breaks) console.error(`  record ${b.at} (after seq ${b.afterSeq ?? 'none'}): ${b.reason}`);
+  console.error(`Last verified link: ${v.head ? `seq ${v.head.seq}, hash ${v.head.hash}` : 'none'}.`);
+  process.exit(1);
 }
-console.error(`Chain BROKEN: ${v.breaks.length} break(s), ${v.chained} link(s) verified across the intact segments.`);
-for (const b of v.breaks) console.error(`  record ${b.at} (after seq ${b.afterSeq ?? 'none'}): ${b.reason}`);
-console.error(`Last verified link: ${v.head ? `seq ${v.head.seq}, hash ${v.head.hash}` : 'none'}.`);
-process.exit(1);
+
+console.log(`Chain intact: ${v.chained} link(s), seq ${v.firstSeq}..${v.head!.seq}.`);
+console.log(`Head: seq ${v.head!.seq}, hash ${v.head!.hash}`);
+
+if (digest) {
+  const sig = verifyAttestation(digest, publishedKeySet(loadKeyHistory()));
+  if (!sig.ok) {
+    console.error(`Digest signature NOT valid: ${sig.reason}.`);
+    process.exit(1);
+  }
+  const match = matchDigestHead(digest, hashAtDigestSeq);
+  if (match === 'matches') {
+    console.log(`Digest confirmed: signed by ${sig.kid}; the chain still has seq ${digestSeq} with the digest's hash. The history up to there was not rewritten.`);
+    process.exit(0);
+  }
+  const why =
+    match === 'absent'
+      ? `the chain does not reach seq ${digestSeq} (it is shorter than the digest claims)`
+      : match === 'rewritten'
+        ? `seq ${digestSeq} now has a DIFFERENT hash than the digest signed — the history was changed after signing`
+        : 'the digest is malformed';
+  console.error(`Digest does NOT match the chain: ${why}.`);
+  process.exit(1);
+}
+process.exit(0);

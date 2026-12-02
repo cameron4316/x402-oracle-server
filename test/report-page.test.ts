@@ -132,10 +132,25 @@ test('outages, spikes and payment figures are shown when the report has them', a
   assert.match(html, /<div class="score degraded"><b>71<\/b> \/ 100<br><span class="badge">degraded<\/span>/);
   assert.match(html, /<td>Down<\/td><td>3 Nov 2026, 10:00 UTC<\/td><td>3 Nov 2026, 11:30 UTC<\/td><td>1 h 30 min<\/td><td>30<\/td>/);
   assert.match(html, /Short errors<\/b> \(a single failed probe\): 3</);
-  assert.match(html, /Latency spikes:<\/b> 2, the slowest 4,200 ms on 5 Nov 2026, 02:00 UTC/);
+  // Every spike in the signed file is listed, not only the slowest.
+  assert.match(html, /Latency spikes<\/b> \(single slow responses\): 2</);
+  assert.match(html, /<td>2 Nov 2026, 01:00 UTC<\/td><td>1,500 ms<\/td>/);
+  assert.match(html, /<td>5 Nov 2026, 02:00 UTC<\/td><td>4,200 ms<\/td>/);
   assert.match(html, /from 400 recorded 402 responses; not part of the score/);
   assert.match(html, /<code>algorand:mainnet<\/code>/);
   assert.match(html, /the older form only\. Payable on Algorand Mainnet: <b>100%<\/b>\. Payable by the current x402 SDK: <b>0%<\/b>/);
+});
+
+test('a long list of spikes is cut at 20, and the page says how many more the signed file holds', async () => {
+  const { signer, keySet } = newKey();
+  const spikes = Array.from({ length: 23 }, (_, i) => ({ at: `2026-11-02T${String(i).padStart(2, '0')}:00:00.000Z`, latencyMs: 2000 + i }));
+  const report = attest(signer, buildReport({ id: 'spiky-2026-11', subject: 'Spiky', scope: 'One endpoint.' }, [card('https://example.com/paid', { spikes })]));
+  const page = await reportPage(publish([report]), 'spiky-2026-11', keySet);
+  assert.ok(page?.verified);
+  assert.match(page.html, /single slow responses\): 23</);
+  assert.ok(page.html.includes('<td>2 Nov 2026, 19:00 UTC</td><td>2,019 ms</td>'));
+  assert.ok(!page.html.includes('2,020 ms'));
+  assert.match(page.html, /<p>and 3 more in the signed file\.<\/p>/);
 });
 
 test('text from a report cannot become markup', async () => {

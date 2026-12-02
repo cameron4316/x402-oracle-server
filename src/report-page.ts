@@ -353,6 +353,22 @@ ${body}
 </table>`;
 }
 
+/** Every spike in the signed file, in its order, up to a limit that keeps the page readable. */
+const MAX_SPIKES_SHOWN = 20;
+function spikesTable(spikes: Json[]): string {
+  const body = spikes
+    .slice(0, MAX_SPIKES_SHOWN)
+    .map((s) => `<tr><td>${esc(when(s.at))}</td><td>${esc(ms(s.latencyMs))}</td></tr>`)
+    .join('\n');
+  const more = spikes.length - MAX_SPIKES_SHOWN;
+  return `<table>
+<thead><tr><th scope="col">When</th><th scope="col">Response time</th></tr></thead>
+<tbody>
+${body}
+</tbody>
+</table>${more > 0 ? `\n<p>and ${esc(fmt(more))} more in the signed file.</p>` : ''}`;
+}
+
 const ID_FORM: Record<string, string> = {
   spec: 'the current standard form',
   legacy: 'the older form only',
@@ -372,7 +388,6 @@ function endpointCard(e: Json): string {
   const score = num(e.score);
   const outages = list(e.sustainedOutages);
   const spikes = list(e.latencySpikes).filter(isObject);
-  const worst = spikes.reduce<Json | null>((a, s) => ((num(s.latencyMs) ?? 0) > (num(a?.latencyMs) ?? -1) ? s : a), null);
   const errors = num(e.transientErrors);
   return `<article class="card">
 <div class="head">
@@ -390,7 +405,8 @@ function endpointCard(e: Json): string {
 <p><b>Sustained outages:</b> ${outages.length ? esc(fmt(outages.length)) : 'none'}</p>
 ${outages.length ? outagesTable(outages) : ''}
 <p><b>Short errors</b> (a single failed probe): ${errors === null ? 'not recorded' : esc(fmt(errors))}</p>
-<p><b>Latency spikes:</b> ${spikes.length ? esc(fmt(spikes.length)) : 'none'}${worst ? `, the slowest ${esc(ms(worst.latencyMs))} on ${esc(when(worst.at))}` : ''}</p>
+<p><b>Latency spikes</b> (single slow responses): ${spikes.length ? esc(fmt(spikes.length)) : 'none'}</p>
+${spikes.length ? spikesTable(spikes) : ''}
 ${isObject(e.payment) ? paymentFacts(e.payment) : ''}
 </div>
 </article>`;

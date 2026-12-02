@@ -28,6 +28,7 @@ import { isExactRoute } from './paid-route-guard.js';
 import { AuditLog } from './mcp-audit.js';
 import { describePaidCall, isPaidArea, type PaidCallRecord } from './paid-call-log.js';
 import { pinnedDispatcher } from './checks/reliability/pinned-fetch.js';
+import { CHAIN_DATED_ROUTE } from './checks/reliability/chain-digest.js';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -324,8 +325,10 @@ async function serveDigest(c: Context, file: string) {
   }
 }
 app.get('/chain/latest.json', (c) => serveDigest(c, 'latest.json'));
-// The date pattern rules out any path but <YYYY-MM-DD>.json, so the file name is safe to join.
-app.get('/chain/:date{\\d{4}-\\d{2}-\\d{2}}.json', (c) => serveDigest(c, `${c.req.param('date')}.json`));
+// The dated-digest route pattern (CHAIN_DATED_ROUTE) keeps the `.json` inside the regex group so it
+// actually matches; the pattern rules out any value but <YYYY-MM-DD>.json, so the param is safe to
+// use as a file name. Shared with its test so both exercise the exact same pattern.
+app.get(CHAIN_DATED_ROUTE, (c) => serveDigest(c, c.req.param('file')));
 
 // --- Machine-readable contract (free, unpaid): OpenAPI 3.1 + JSON Schemas of every response shape ---
 const openApiDoc = buildOpenApi(routes as unknown as Record<string, PaidRouteLike>, {

@@ -210,6 +210,18 @@ export function buildOpenApi(routes: Record<string, PaidRouteLike>, opts: { maxB
       '/status': freeText('The same service status as a page for people', 'text/html'),
       '/terms.txt': freeText('Service terms, plain text'),
       '/terms': freeText('Service terms, as a page for people', 'text/html'),
+      '/chain/latest.json': freeJson('Latest signed digest of the tamper-evident observation history (chain head at a point in time)'),
+      '/chain/{date}.json': {
+        get: {
+          summary: 'Signed chain digest for a given UTC day (immutable once written)',
+          tags: ['Discovery'],
+          parameters: [{ name: 'date', in: 'path', required: true, schema: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' } }],
+          responses: {
+            '200': { description: 'Signed digest (verify per docs/attestation.md; check against the log with scripts/verify-chain.ts --digest).', content: { 'application/json': {} } },
+            '404': problemResponse('No digest for that day.'),
+          },
+        },
+      },
       '/llms.txt': freeText('Agent-facing guide'),
       '/openapi.json': freeJson('This document'),
       '/schema/check-result.json': freeJson('JSON Schema of a reliability result'),

@@ -99,7 +99,7 @@ test('a one-shot probe is persisted to the one-shot log, not the monitor log, an
       return [];
     }
   })();
-  assert.ok(!monitorTargets.includes(target), 'the one-shot probe must not be written into the monitor log');
+  assert.ok(!monitorTargets.some((t) => t === target), 'the one-shot probe must not be written into the monitor log');
 
   const enrolled: string[] = JSON.parse(readFileSync(targetsFile, 'utf8'));
   assert.ok(

@@ -33,7 +33,7 @@ test('the check catches a page that drifts from the pinned list or from the repo
     ['a requirement removed', (t) => t.replace(/^\| OSPS-VM-02\.01 .*\n/m, ''), /OSPS-VM-02\.01 is in the pinned list but not on the page/],
     ['a requirement invented', (t) => t.replace('| OSPS-VM-02.01 |', '| OSPS-VM-09.09 |'), /OSPS-VM-09\.09 is on the page but not in the pinned list/],
     ['a status that is not one of the four', (t) => t.replace('| Not applicable | The project', '| Mostly met | The project'), /unknown status "Mostly met"/],
-    ['a summary count that differs from the rows', (t) => t.replace('| Met | 22 |', '| Met | 23 |'), /the summary says 23 "Met", the table has 22/],
+    ['a summary count that differs from the rows', (t) => t.replace('| Met | 23 |', '| Met | 24 |'), /the summary says 24 "Met", the table has 23/],
   ];
   for (const [name, change, expected] of cases) {
     const run = checkCopy(change);

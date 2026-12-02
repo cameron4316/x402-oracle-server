@@ -209,6 +209,14 @@ await check('GET /reliability with a private target -> 400 Problem Details befor
   expect(/not accepted/.test((await res.json()).detail ?? ''), 'detail does not explain the refusal');
 });
 
+await check('GET /reliability with an odd spelling of an internal address -> 400 before payment', async () => {
+  for (const target of ['http://[::ffff:0:169.254.169.254]/metadata/v1.json', 'http://169.254.169.254../metadata/v1.json', 'http://[2002:a9fe:a9fe::1]/']) {
+    const res = await get('/reliability?target=' + encodeURIComponent(target));
+    await expectProblem(res, 400);
+    expect(!res.headers.get('payment-required'), `${target}: a refused target must not get a payment requirement`);
+  }
+});
+
 await check('POST /reliability/batch with a private target -> 400 Problem Details before payment', async () => {
   const res = await get('/reliability/batch', {
     method: 'POST',

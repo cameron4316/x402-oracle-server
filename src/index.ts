@@ -11,7 +11,7 @@ import { CONFIG } from './config.js';
 import { routes } from './routes.config.js';
 import { getCheck } from './checks/registry.js';
 import { MAX_BATCH_TARGETS, reliabilityBatch } from './checks/reliability/batch.js';
-import { checkTarget, describeRefusedTargets } from './checks/reliability/target-url.js';
+import { checkTarget, describeRefusedTargets, TargetRejectedError } from './checks/reliability/target-url.js';
 import { parseWindowHours, WINDOW_HOURS_ALLOWED } from './checks/reliability/window.js';
 import { PUBLISHED_SCHEMAS } from './contract/schema.js';
 import { buildOpenApi, type PaidRouteLike } from './contract/openapi.js';
@@ -130,7 +130,15 @@ app.get('/reliability', async (c) => {
   if (!check) return problemResponse(c, 500, 'reliability check not registered');
   const window = parseWindowHours(c.req.query('windowHours'));
   if (!window.ok) return problemResponse(c, 400, `${window.reason}.`);
-  const result = await check.run(target, { windowHours: window.hours });
+  let result;
+  try {
+    result = await check.run(target, { windowHours: window.hours });
+  } catch (err) {
+    // A target the probe itself refused (its host resolves to a private address or to this machine).
+    // Nothing was stored or enrolled, and a 400 is never charged.
+    if (err instanceof TargetRejectedError) return problemResponse(c, 400, `Target not accepted: ${err.reason}.`);
+    throw err;
+  }
   // Signed after payment and after the check: the payment middleware is not involved.
   return c.json(signer ? attest(signer, result) : result);
 });
@@ -157,7 +165,14 @@ app.post('/reliability/batch', async (c) => {
   // Refuse rather than skip: nobody pays for a batch in which some targets were silently dropped.
   const refused = describeRefusedTargets(targets);
   if (refused) return problemResponse(c, 400, refused);
-  const result = await reliabilityBatch(targets, window.hours);
+  let result;
+  try {
+    result = await reliabilityBatch(targets, window.hours);
+  } catch (err) {
+    // New targets whose host resolves to a private address or to this machine: nothing enrolled, not charged.
+    if (err instanceof TargetRejectedError) return problemResponse(c, 400, err.reason);
+    throw err;
+  }
   return c.json(signer ? attestBatch(signer, result) : result);
 });
 

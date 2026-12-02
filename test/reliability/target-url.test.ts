@@ -1,7 +1,17 @@
 // Which targets Hosannaith will probe (src/checks/reliability/target-url.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { assertTarget, checkTarget, describeRefusedTargets, MAX_TARGET_LENGTH, TargetRejectedError } from '../../src/checks/reliability/target-url.js';
+import {
+  assertTarget,
+  checkTarget,
+  describeRefusedTargets,
+  detectOwnAddresses,
+  isOwnAddress,
+  isRefusedAddress,
+  MAX_TARGET_LENGTH,
+  setOwnAddresses,
+  TargetRejectedError,
+} from '../../src/checks/reliability/target-url.js';
 
 const allowed = [
   'https://x402.goplausible.xyz/examples/weather',
@@ -33,6 +43,16 @@ const refused: Array<[string, RegExp]> = [
   ['http://[fe80::1]/', /private or reserved/],
   ['http://[fd00::1]/', /private or reserved/],
   ['http://[64:ff9b::7f00:1]/', /private or reserved/],
+  // Other IPv6 forms that carry an IPv4 address inside them.
+  ['http://[::ffff:0:169.254.169.254]/metadata/v1.json', /private or reserved/], // IPv4-translated
+  ['http://[64:ff9b:1::a9fe:a9fe]/', /private or reserved/], // local-use NAT64
+  ['http://[2002:a9fe:a9fe::1]/', /private or reserved/], // 6to4
+  ['http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', /private or reserved/], // Teredo
+  // Host names with an empty label: resolvers disagree about them, so they are refused outright.
+  ['http://169.254.169.254../metadata/v1.json', /not a valid host name/],
+  ['http://example..com/', /not a valid host name/],
+  ['http://.example.com/', /not a valid host name/],
+  ['http://example.com../', /not a valid host name/],
   ['http://localhost:4021/', /not a public host name/],
   ['http://api.localhost/', /not a public host name/],
   ['http://printer.local/', /not a public host name/],
@@ -84,4 +104,42 @@ test('describeRefusedTargets names what a batch may not contain, or returns null
   assert.match(one ?? '', /^2 target\(s\) not accepted: http:\/\/10\.0\.0\.1\/x \(target points at a private or reserved address\); 42 \(target must be a string\)\.$/);
   const many = describeRefusedTargets(Array.from({ length: 8 }, (_, i) => `http://127.0.0.${i + 1}/`));
   assert.match(many ?? '', /^8 target\(s\) not accepted: .*; and 3 more\.$/);
+});
+
+test("this machine's own public addresses are refused, in any spelling, on any port", () => {
+  try {
+    setOwnAddresses(['45.55.90.244', '2604:a880:400:d1::1%eth0', 'not an address']);
+    for (const t of [
+      'http://45.55.90.244:4021/health',
+      'http://45.55.90.244:9229/json',
+      'https://45.55.90.244/',
+      'http://[::ffff:45.55.90.244]/',
+      'http://[::ffff:2d37:5af4]/', // the same address written in hex
+      'http://758602484/', // and as a decimal integer
+      'http://[2604:a880:400:d1::1]/',
+      'http://[2604:A880:0400:00D1:0:0:0:1]/',
+    ]) {
+      const r = checkTarget(t);
+      assert.equal(r.ok, false, `${t} should be refused`);
+      assert.match((r as { reason: string }).reason, /this service itself/, t);
+    }
+    assert.equal(isOwnAddress('45.55.90.244'), true);
+    assert.equal(isRefusedAddress('45.55.90.244'), true);
+    assert.equal(isOwnAddress('2604:a880:400:d1:0:0:0:1'), true);
+    // A neighbouring address is someone else's.
+    assert.equal(checkTarget('http://45.55.90.245/').ok, true);
+    assert.equal(isRefusedAddress('45.55.90.245'), false);
+    // Loopback and private addresses keep their own wording, even though they are on interfaces too.
+    setOwnAddresses(['127.0.0.1', '10.0.0.5', '::1']);
+    assert.match((checkTarget('http://127.0.0.1/') as { reason: string }).reason, /private or reserved/);
+    assert.equal(isOwnAddress('10.0.0.5'), false);
+    assert.equal(isRefusedAddress('10.0.0.5'), true);
+  } finally {
+    setOwnAddresses(detectOwnAddresses());
+  }
+});
+
+test('the addresses of the local network interfaces are found at load', () => {
+  const found = detectOwnAddresses();
+  assert.ok(found.includes('127.0.0.1') || found.includes('::1'), `no loopback address among ${found.join(', ')}`);
 });

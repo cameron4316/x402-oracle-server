@@ -21,7 +21,8 @@ process.env.MONITOR_TARGETS = '';
 process.env.MONITOR_INTERVAL_SECONDS = '60';
 process.env.OBSERVATION_LOG = observationLog;
 
-const { reliabilityCheck } = await import('../../src/checks/reliability/index.js');
+const { reliabilityCheck, enrollmentInternals } = await import('../../src/checks/reliability/index.js');
+const { TargetRejectedError } = await import('../../src/checks/reliability/target-url.js');
 
 function mockFetch(status: number) {
   const originalFetch = globalThis.fetch;
@@ -174,6 +175,102 @@ test('a batch skips disallowed targets and enrolls only the allowed ones', async
   const enrolled: string[] = JSON.parse(readFileSync(targetsFile, 'utf8'));
   assert.ok(enrolled.some((t) => t === 'https://batch.example/allowed'));
   assert.ok(!enrolled.some((t) => t === 'http://10.0.0.1/x' || t === 'http://[::1]/'));
+});
+
+const readEnrolled = (): string[] => {
+  try {
+    return JSON.parse(readFileSync(targetsFile, 'utf8'));
+  } catch {
+    return [];
+  }
+};
+const readObservedTargets = (): string[] => {
+  try {
+    return readFileSync(observationLog, 'utf8').split('\n').filter(Boolean).map((line) => (JSON.parse(line) as { target: string }).target);
+  } catch {
+    return [];
+  }
+};
+
+test('a new target that the probe refuses is rejected: nothing stored, nothing enrolled', async () => {
+  const target = 'http://rebind.example.net/metadata';
+  const realProbe = enrollmentInternals.probe;
+  enrollmentInternals.probe = async (t) => ({
+    target: t,
+    at: new Date().toISOString(),
+    reachable: false,
+    httpStatus: null,
+    demandedPayment: false,
+    latencyMs: null,
+    error: 'refused: host resolves to a private or reserved address',
+  });
+  try {
+    await assert.rejects(
+      () => reliabilityCheck.run(target),
+      (e: unknown) => e instanceof TargetRejectedError && e.reason === 'host resolves to a private or reserved address',
+    );
+  } finally {
+    enrollmentInternals.probe = realProbe;
+  }
+  assert.ok(!readEnrolled().includes(target), 'a refused target must not be enrolled');
+  assert.ok(!readObservedTargets().includes(target), 'a refused probe must not be stored');
+});
+
+test('a new target that is simply down is still reported and enrolled', async () => {
+  const target = 'https://down.example.net/x402';
+  const realProbe = enrollmentInternals.probe;
+  enrollmentInternals.probe = async (t) => ({ target: t, at: new Date().toISOString(), reachable: false, httpStatus: null, demandedPayment: false, latencyMs: null, error: 'fetch failed' });
+  try {
+    const result = await reliabilityCheck.run(target);
+    assert.equal(result.detail.confidence, 'one-shot');
+  } finally {
+    enrollmentInternals.probe = realProbe;
+  }
+  assert.ok(readEnrolled().includes(target));
+  assert.ok(readObservedTargets().includes(target));
+});
+
+test('a batch with a new target that resolves to a private address is rejected whole: nothing enrolled', async () => {
+  const { reliabilityBatch } = await import('../../src/checks/reliability/batch.js');
+  const realResolve = enrollmentInternals.resolve;
+  enrollmentInternals.resolve = async (host) => [{ address: host === 'rebind.example.org' ? '169.254.169.254' : '93.184.216.34' }];
+  try {
+    await assert.rejects(
+      () => reliabilityBatch(['https://fine.example.org/a', 'http://rebind.example.org/metadata']),
+      (e: unknown) =>
+        e instanceof TargetRejectedError &&
+        e.reason === '1 target(s) not accepted: http://rebind.example.org/metadata (target host resolves to a private or reserved address).',
+    );
+    const enrolled = readEnrolled();
+    assert.ok(!enrolled.includes('http://rebind.example.org/metadata'));
+    assert.ok(!enrolled.includes('https://fine.example.org/a'), 'the allowed target of a refused batch must not be enrolled either');
+
+    // The same batch without the refused target goes through and enrolls.
+    const ok = await reliabilityBatch(['https://fine.example.org/a']);
+    assert.equal(ok.results[0].detail.confidence, 'pending');
+    assert.ok(readEnrolled().includes('https://fine.example.org/a'));
+  } finally {
+    enrollmentInternals.resolve = realResolve;
+  }
+});
+
+test('a batch still scores a target that has history, whatever its name resolves to now', async () => {
+  const { reliabilityBatch } = await import('../../src/checks/reliability/batch.js');
+  const target = 'https://history.example.org/moved-inside';
+  seedHistory(target, 30);
+  const realResolve = enrollmentInternals.resolve;
+  const asked: string[] = [];
+  enrollmentInternals.resolve = async (host) => {
+    asked.push(host);
+    return [{ address: '10.0.0.9' }];
+  };
+  try {
+    const batch = await reliabilityBatch([target]);
+    assert.equal(batch.results[0].detail.confidence, 'history');
+    assert.deepEqual(asked, [], 'only targets about to be enrolled are looked up');
+  } finally {
+    enrollmentInternals.resolve = realResolve;
+  }
 });
 
 test('windowHours: 168 and 720 read older history that the default 24 h window leaves out', async () => {

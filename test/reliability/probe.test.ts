@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { probe, type Resolver } from '../../src/checks/reliability/monitor.js';
+import { detectOwnAddresses, setOwnAddresses } from '../../src/checks/reliability/target-url.js';
 
 const ALGO_MAIN_LEGACY = 'algorand:wGHE2Pwdvd7S12BL5FaOP20EGYesN73ktiC1qzkkit8=';
 const publicDns: Resolver = async () => [{ address: '93.184.216.34' }];
@@ -107,6 +108,23 @@ test('a host name that resolves to a private address is refused before any reque
   assert.equal(o.reachable, false);
   assert.match(o.error ?? '', /resolves to a private or reserved address/);
   assert.equal(f.calls.length, 0);
+});
+
+test("a host name that resolves to this machine's own public address is refused before any request", async () => {
+  const f = fakeFetch({ 'http://self.example.com:4021/health': () => new Response('{"ok":true}', { status: 200 }) });
+  try {
+    setOwnAddresses(['45.55.90.244']);
+    const o = await probe('http://self.example.com:4021/health', 5000, async () => [{ address: '45.55.90.244' }]);
+    assert.equal(o.reachable, false);
+    assert.equal(o.error, 'refused: host resolves to this service itself');
+    assert.equal(f.calls.length, 0);
+    const literal = await probe('http://45.55.90.244:4021/health', 5000, publicDns);
+    assert.match(literal.error ?? '', /^refused: target points at this service itself/);
+    assert.equal(f.calls.length, 0);
+  } finally {
+    f.restore();
+    setOwnAddresses(detectOwnAddresses());
+  }
 });
 
 test('an unresolvable host behaves as before: fetch decides', async () => {

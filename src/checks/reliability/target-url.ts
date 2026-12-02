@@ -12,7 +12,13 @@
 //
 // A public host name that resolves (or redirects) to a refused address is caught at probe time:
 // probe() in monitor.ts resolves every hop with isRefusedAddress() and follows redirects itself.
+//
+// "Our own machine" includes its PUBLIC addresses. A private-range list alone does not cover them,
+// and a probe sent to the server's own public IP reaches whatever listens locally on any port. So
+// every address on a local network interface is refused as well (plus any listed in OWN_ADDRESSES,
+// for an address that is routed to this machine without being on an interface).
 import { BlockList, isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
 
 export const MAX_TARGET_LENGTH = 2048;
 
@@ -38,7 +44,11 @@ for (const [net, prefix] of [
 for (const [net, prefix] of [
   ['::', 128], // unspecified
   ['::1', 128], // loopback
+  ['::ffff:0:0:0', 96], // IPv4-translated (embeds IPv4)
   ['64:ff9b::', 96], // NAT64 (embeds IPv4)
+  ['64:ff9b:1::', 48], // local-use NAT64 (embeds IPv4)
+  ['2001::', 23], // IETF protocol assignments, incl. Teredo (embeds IPv4)
+  ['2002::', 16], // 6to4 (embeds IPv4)
   ['100::', 64], // discard
   ['2001:db8::', 32], // documentation
   ['fc00::', 7], // unique local
@@ -52,28 +62,69 @@ const INTERNAL_NAME = /(^|\.)(localhost|local|internal|intranet|lan|home\.arpa)$
 
 export type TargetCheck = { ok: true; target: string } | { ok: false; target: string; reason: string };
 
-/** Whether an IP address (v4 or v6, no brackets) is in a refused range. Non-IPs return false. */
-export function isRefusedAddress(ip: string): boolean {
-  return blockedAddress(ip);
+// --- this machine's own addresses
+
+/** One spelling per address, so that two spellings of the same address compare equal. */
+function canonicalIp(ip: string): string {
+  const bare = ip.split('%')[0]; // drop an IPv6 zone id
+  if (isIP(bare) !== 6) return bare;
+  try {
+    return new URL(`http://[${bare}]/`).hostname.slice(1, -1);
+  } catch {
+    return bare.toLowerCase();
+  }
 }
 
-function blockedAddress(host: string): boolean {
+const own = new Set<string>();
+
+/** Replaces the set of addresses treated as this machine's own. Called once at load; tests call it too. */
+export function setOwnAddresses(addresses: readonly string[]): void {
+  own.clear();
+  for (const a of addresses) {
+    const ip = canonicalIp(a.trim());
+    if (isIP(ip)) own.add(ip);
+  }
+}
+
+/** Every address on a local network interface, plus any in OWN_ADDRESSES (comma separated). */
+export function detectOwnAddresses(): string[] {
+  const local = Object.values(networkInterfaces()).flatMap((list) => (list ?? []).map((i) => i.address));
+  const extra = (process.env.OWN_ADDRESSES ?? '').split(',').map((a) => a.trim()).filter(Boolean);
+  return [...local, ...extra];
+}
+setOwnAddresses(detectOwnAddresses());
+
+type Refusal = 'own' | 'reserved' | null;
+
+function classify(host: string): Refusal {
   const family = isIP(host);
-  if (family === 4) return blocked.check(host, 'ipv4');
-  if (family !== 6) return false;
+  if (family === 0) return null;
+  // A refused range is reported as that (loopback and private addresses are also on local
+  // interfaces); "own" is for an address of this machine that the ranges do not cover.
+  if (family === 4) return blocked.check(host, 'ipv4') ? 'reserved' : own.has(host) ? 'own' : null;
   // IPv4-mapped / -compatible IPv6 (::ffff:10.0.0.1, ::ffff:a00:1) is checked as the IPv4 inside it.
   const mapped = /^::(ffff:)?(.+)$/i.exec(host);
   if (mapped && mapped[2] !== '1' && mapped[2] !== '') {
-    const inner = mapped[2];
-    if (isIP(inner) === 4) return blocked.check(inner, 'ipv4');
-    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(inner);
+    let inner: string | null = null;
+    if (isIP(mapped[2]) === 4) inner = mapped[2];
+    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(mapped[2]);
     if (hex) {
       const n = (parseInt(hex[1], 16) << 16) | parseInt(hex[2], 16);
-      const v4 = [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
-      return blocked.check(v4, 'ipv4');
+      inner = [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
     }
+    if (inner !== null) return blocked.check(inner, 'ipv4') ? 'reserved' : own.has(inner) ? 'own' : null;
   }
-  return blocked.check(host, 'ipv6');
+  return blocked.check(host, 'ipv6') ? 'reserved' : own.has(canonicalIp(host)) ? 'own' : null;
+}
+
+/** Whether an IP address (v4 or v6, no brackets) may not be probed: a refused range, or this machine. Non-IPs return false. */
+export function isRefusedAddress(ip: string): boolean {
+  return classify(ip) !== null;
+}
+
+/** Whether an IP address is one of this machine's own. */
+export function isOwnAddress(ip: string): boolean {
+  return classify(ip) === 'own';
 }
 
 /** Whether Hosannaith will probe this URL. Never throws. */
@@ -97,10 +148,17 @@ export function checkTarget(raw: unknown): TargetCheck {
   // WHATWG URL parsing already normalizes IPv4 written as decimal, hex or octal (2130706433 -> 127.0.0.1).
   const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!host) return { ok: false, target, reason: 'target has no host' };
+  // An empty label ("a..b", or two dots at the end) is not a host name. Resolvers disagree about
+  // what such a name means, so it is refused instead of being left to them.
+  if (host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+    return { ok: false, target, reason: 'target host is not a valid host name' };
+  }
   if (INTERNAL_NAME.test(host) || (!host.includes('.') && isIP(host) === 0)) {
     return { ok: false, target, reason: 'target host is not a public host name' };
   }
-  if (blockedAddress(host)) return { ok: false, target, reason: 'target points at a private or reserved address' };
+  const refusal = classify(host);
+  if (refusal === 'own') return { ok: false, target, reason: 'target points at this service itself' };
+  if (refusal === 'reserved') return { ok: false, target, reason: 'target points at a private or reserved address' };
   return { ok: true, target };
 }
 
@@ -109,7 +167,12 @@ export function checkTarget(raw: unknown): TargetCheck {
  * Used both before payment and by the paid handler, so the two can never disagree.
  */
 export function describeRefusedTargets(targets: readonly unknown[]): string | null {
-  const refused = targets.map(checkTarget).filter((r): r is Extract<TargetCheck, { ok: false }> => !r.ok);
+  return describeRefused(targets.map(checkTarget));
+}
+
+/** The same sentence, from checks already made (target-resolve.ts makes them with a name lookup). */
+export function describeRefused(checks: readonly TargetCheck[]): string | null {
+  const refused = checks.filter((r): r is Extract<TargetCheck, { ok: false }> => !r.ok);
   if (refused.length === 0) return null;
   const shown = refused.slice(0, 5).map((r) => `${r.target} (${r.reason})`).join('; ');
   const more = refused.length > 5 ? `; and ${refused.length - 5} more` : '';

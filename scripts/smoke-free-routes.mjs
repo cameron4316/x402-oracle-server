@@ -220,6 +220,39 @@ await check('POST /reliability/batch with a private target -> 400 Problem Detail
   expect(/127\.0\.0\.1/.test((await res.json()).detail ?? ''), 'detail does not name the refused target');
 });
 
+// A paid handler may only ever answer the exact method and path the payment gate is configured
+// for. The router also sends a HEAD request to a GET handler, so HEAD is the case that matters most;
+// the others are here so that a change in the router or the gate cannot open a way round unnoticed.
+// The target is one that is already monitored, so nothing is probed or enrolled by these requests.
+await check('no unpaid request reaches a paid handler by another method or spelling of the path', async () => {
+  const query = '?target=' + encodeURIComponent('https://x402.goplausible.xyz/examples/weather');
+  const batch = { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets: ['https://x402.goplausible.xyz/examples/weather'] }) };
+  const tries = [
+    ['HEAD', '/reliability' + query],
+    ['HEAD', '/reliability'],
+    ['HEAD', '/reliability/batch'],
+    ['PUT', '/reliability' + query],
+    ['PATCH', '/reliability' + query],
+    ['DELETE', '/reliability' + query],
+    ['OPTIONS', '/reliability' + query],
+    ['POST', '/reliability' + query],
+    ['GET', '/reliability/' + query],
+    ['GET', '//reliability' + query],
+    ['GET', '/RELIABILITY' + query],
+    ['GET', '/reliability%2F' + query],
+    ['PUT', '/reliability/batch', batch],
+    ['POST', '/reliability/batch/', batch],
+    ['POST', '//reliability/batch', batch],
+  ];
+  for (const [method, path, init] of tries) {
+    const res = await get(path, { method, redirect: 'manual', ...(init ?? {}) });
+    expect(res.status === 402 || res.status >= 400, `${method} ${path} answered ${res.status} without payment`);
+    expect(res.status !== 200, `${method} ${path} answered 200 without payment`);
+  }
+  const head = await get('/reliability' + query, { method: 'HEAD' });
+  expect(head.status === 405 || head.status === 402, `HEAD /reliability?target=... status ${head.status} (want 405 or 402)`);
+});
+
 await check('windowHours: 168 still gets the 402; 48 gets a 400 before payment', async () => {
   const ok = await get('/reliability?target=' + encodeURIComponent('https://x402.goplausible.xyz/examples/weather') + '&windowHours=168');
   expect(ok.status === 402, `windowHours=168 status ${ok.status}`);

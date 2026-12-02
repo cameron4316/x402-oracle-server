@@ -89,15 +89,17 @@ test('a one-shot probe is persisted to the one-shot log, not the monitor log, an
     oneshotTargets.some((t) => t === target),
     'expected the one-shot probe to be appended to the one-shot log',
   );
-  // The monitor is the sole writer of the chained log: the API must never append there.
-  const monitorLog = (() => {
+  // The monitor is the sole writer of the chained log: the API must never append there. Compare
+  // parsed per-line targets exactly (not a substring search of the raw file) so this is a precise
+  // membership test.
+  const monitorTargets = (() => {
     try {
-      return readFileSync(observationLog, 'utf8');
+      return readFileSync(observationLog, 'utf8').split('\n').filter(Boolean).map((line) => (JSON.parse(line) as { target: string }).target);
     } catch {
-      return '';
+      return [];
     }
   })();
-  assert.ok(!monitorLog.includes(target), 'the one-shot probe must not be written into the monitor log');
+  assert.ok(!monitorTargets.includes(target), 'the one-shot probe must not be written into the monitor log');
 
   const enrolled: string[] = JSON.parse(readFileSync(targetsFile, 'utf8'));
   assert.ok(

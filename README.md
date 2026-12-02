@@ -189,11 +189,11 @@ first; `--head` prints the current verified head).
 Be precise about what this does and does not show. On its own, a chain that checks out only proves
 the log is *internally* consistent — an attacker with write access could rewrite the whole log and
 recompute a fresh, equally consistent chain from genesis. What makes a rewrite detectable is an
-**externally held reference**: a signed digest of the head at a point in time
-(`scripts/chain-digest.ts`, a later change), so anyone can confirm the same seq still has the same
-hash. Even then, this proves only that the history was not rewritten *after* it was recorded; it
-does not prove a single server recorded the truth at the time. A second probe location and an
-on-chain anchor (both planned) are what strengthen that.
+**externally held reference**: a signed digest of the head at a point in time (the signed daily
+digest below), so anyone who recorded one can confirm the same seq still has the same hash. Even
+then, this proves only that the history was not rewritten *after* it was recorded; it does not prove
+a single server recorded the truth at the time. A second probe location and an on-chain anchor (both
+planned) are what strengthen that.
 
 Only the monitor's continuous observations are chained. A one-shot probe — a first-seen target
 scored live when someone pays to check it — is written to a separate `oneshot-observations.jsonl`
@@ -201,11 +201,23 @@ and is deliberately not part of the chain, so the monitor stays the single write
 log. Chaining is on by default; `CHAIN_OBSERVATIONS=0` turns it off.
 
 A **signed daily digest** commits to the chain head: `scripts/chain-digest.ts` signs the current
-`{ seq, hash }` with the oracle key and the API serves it at `/chain/latest.json` and
-`/chain/<YYYY-MM-DD>.json`. Record a digest and you can later confirm the same seq still has the same
-hash — so the history up to there was not rewritten after the digest was signed. Check a digest
-against the log with `scripts/verify-chain.ts --digest <file>` (it verifies the signature against the
-published keys and the committed head against the chain).
+`{ seq, hash }` — and a commitment to the unchained lines before the chain, so the pre-chain history
+is pinned too — with the oracle key, and the API serves it at `/chain/latest.json` and
+`/chain/<YYYY-MM-DD>.json`. Each day's dated digest is immutable: once written it is never
+overwritten. Check a digest against the log with `scripts/verify-chain.ts --digest <file>` (it
+verifies the signature against the published keys, the committed head against the chain, and the
+prefix commitment against the pre-chain lines).
+
+Who can check a digest, and what it is still worth trusting: anyone who **recorded a copy of a
+digest at the time** — a monitored operator, an auditor, the Foundation, or an agent that saved
+`/chain/latest.json` — can later confirm the oracle did not rewrite the history up to that seq.
+Their own saved copy is the reference; they do not have to trust the oracle's current word for it.
+What a self-held digest does *not* prove is *when* it was signed: the oracle alone could, in
+principle, produce a digest and backdate the file. Removing that last bit of trust needs an
+**independent witness to the digest's existence at a time** — publishing each digest's hash to a
+timestamping service such as [OpenTimestamps](https://opentimestamps.org/) (anchored in Bitcoin) or
+anchoring it on Algorand. Those are planned; until then, a third party's own recorded copy is the
+strongest check.
 
 ---
 

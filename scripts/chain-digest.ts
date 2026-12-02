@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { loadSigner } from '../src/attest/keyset.js';
 import { attest } from '../src/attest/sign.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { buildChainDigestBody } from '../src/checks/reliability/chain-digest.js';
+import { buildChainDigestBody, ChainPrefixHasher } from '../src/checks/reliability/chain-digest.js';
 import type { Observation } from '../src/checks/reliability/store.js';
 
 function arg(name: string, fallback: string): string {
@@ -35,15 +35,20 @@ if (!signer) {
 }
 
 const verifier = new ChainVerifier();
+const prefix = new ChainPrefixHasher();
 let coversUpTo: string | null = null;
 for await (const line of createInterface({ input: createReadStream(logPath, 'utf8'), crlfDelay: Infinity })) {
-  if (!line.trim()) continue;
-  let record: Observation;
-  try {
-    record = JSON.parse(line) as Observation;
-  } catch {
-    continue;
+  let record: Observation | null = null;
+  if (line.trim()) {
+    try {
+      record = JSON.parse(line) as Observation;
+    } catch {
+      record = null;
+    }
   }
+  // Commit to every raw line before the first chained record, so the unchained prefix is pinned too.
+  prefix.observe(line, !!record?.chain);
+  if (!record) continue;
   verifier.push(record);
   if (record.chain && typeof record.at === 'string') coversUpTo = record.at;
 }
@@ -58,13 +63,23 @@ if (!v.ok || !v.head) {
   process.exit(1);
 }
 
-const body = buildChainDigestBody({ head: v.head, chained: v.chained, firstSeq: v.firstSeq, coversUpTo });
+const body = buildChainDigestBody({ head: v.head, chained: v.chained, firstSeq: v.firstSeq, coversUpTo, prefix: prefix.result() });
 const digest = attest(signer, body);
 const json = JSON.stringify(digest, null, 2);
 
 mkdirSync(dir, { recursive: true });
 const dated = join(dir, `${date}.json`);
-writeFileSync(dated, json);
+// A day's digest is immutable: once written it is never overwritten (that is the point of pinning
+// the head at a moment in time). wx fails if the file already exists.
+try {
+  writeFileSync(dated, json, { flag: 'wx' });
+} catch (err) {
+  if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+    console.error(`chain-digest: ${dated} already exists; a day's digest is immutable and is not overwritten. Nothing to do.`);
+    process.exit(0);
+  }
+  throw err;
+}
 writeFileSync(join(dir, 'latest.json'), json);
 if (outPath) writeFileSync(outPath, json);
 

@@ -18,7 +18,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { Observation } from '../src/checks/reliability/store.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { digestHead, matchDigestHead } from '../src/checks/reliability/chain-digest.js';
+import { ChainPrefixHasher, digestHead, matchDigestHead, matchDigestPrefix } from '../src/checks/reliability/chain-digest.js';
 import { loadKeyHistory, publishedKeySet } from '../src/attest/keyset.js';
 import { verifyAttestation } from '../src/attest/verify.js';
 
@@ -60,19 +60,24 @@ stream.on('error', (err) => {
 });
 
 const verifier = new ChainVerifier();
+const prefix = new ChainPrefixHasher();
 let lines = 0;
 let malformed = 0;
 let hashAtDigestSeq: string | undefined;
 for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
-  if (!line.trim()) continue;
-  lines++;
-  let record: Observation;
-  try {
-    record = JSON.parse(line) as Observation;
-  } catch {
-    malformed++;
-    continue; // a malformed JSON line is not a chain record; the verifier is not fed it
+  let record: Observation | null = null;
+  if (line.trim()) {
+    lines++;
+    try {
+      record = JSON.parse(line) as Observation;
+    } catch {
+      malformed++;
+      record = null; // a malformed JSON line is not a chain record; the verifier is not fed it
+    }
   }
+  // Recompute the prefix commitment the same way the signer did.
+  prefix.observe(line, !!record?.chain);
+  if (!record) continue;
   verifier.push(record);
   if (digestSeq !== null && record.chain && record.chain.seq === digestSeq) hashAtDigestSeq = record.chain.hash;
 }
@@ -111,17 +116,24 @@ if (digest) {
     process.exit(1);
   }
   const match = matchDigestHead(digest, hashAtDigestSeq);
-  if (match === 'matches') {
-    console.log(`Digest confirmed: signed by ${sig.kid}; the chain still has seq ${digestSeq} with the digest's hash. The history up to there was not rewritten.`);
-    process.exit(0);
+  if (match !== 'matches') {
+    const why =
+      match === 'absent'
+        ? `the chain does not reach seq ${digestSeq} (it is shorter than the digest claims)`
+        : match === 'rewritten'
+          ? `seq ${digestSeq} now has a DIFFERENT hash than the digest signed — the history was changed after signing`
+          : 'the digest is malformed';
+    console.error(`Digest does NOT match the chain: ${why}.`);
+    process.exit(1);
   }
-  const why =
-    match === 'absent'
-      ? `the chain does not reach seq ${digestSeq} (it is shorter than the digest claims)`
-      : match === 'rewritten'
-        ? `seq ${digestSeq} now has a DIFFERENT hash than the digest signed — the history was changed after signing`
-        : 'the digest is malformed';
-  console.error(`Digest does NOT match the chain: ${why}.`);
-  process.exit(1);
+  // The chained head matches; also confirm the unchained prefix before the chain is unchanged.
+  const prefixMatch = matchDigestPrefix(digest, prefix.result());
+  if (prefixMatch === 'altered') {
+    console.error(`Digest head matches, but the unchained lines BEFORE the chain were altered since signing (the digest committed to ${(digest as { prefix?: { lines?: number } }).prefix?.lines} prefix line(s)).`);
+    process.exit(1);
+  }
+  const prefixNote = prefixMatch === 'malformed' ? ' (digest carries no prefix commitment)' : '';
+  console.log(`Digest confirmed: signed by ${sig.kid}; the chain still has seq ${digestSeq} with the digest's hash, and the pre-chain prefix is unchanged${prefixNote}. The history up to there was not rewritten.`);
+  process.exit(0);
 }
 process.exit(0);

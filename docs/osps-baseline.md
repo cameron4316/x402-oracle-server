@@ -13,12 +13,12 @@ names where to look, so anyone can check it.
 | | |
 |---|---|
 | Level 1 requirements | 24 |
-| Met | 22 |
+| Met | 23 |
 | Not applicable | 1 |
-| To confirm | 1 |
+| To confirm | 0 |
 | Not met | 0 |
 
-Last checked: 2026-11-19. Levels 2 and 3 have not been assessed.
+Last checked: 2026-12-02. Levels 2 and 3 have not been assessed.
 
 ## How to read the table
 
@@ -35,7 +35,7 @@ The requirement text in the second column is shortened. The full wording is in t
 
 | Requirement | What it asks | Status | Evidence |
 |---|---|---|---|
-| OSPS-AC-01.01 | Multi-factor authentication to read or change sensitive resources in the repository | To confirm | The maintainer's GitHub account must have two-factor authentication on. This cannot be read from the repository. Releases already need a second factor: `.github/workflows/publish.yml` only stages a release, and the maintainer approves it on npm with 2FA. |
+| OSPS-AC-01.01 | Multi-factor authentication to read or change sensitive resources in the repository | Met | The maintainer's GitHub account, the only account with write access, has two-factor authentication on. This is an account setting that cannot be read from the repository; the maintainer confirmed it on 2026-12-02. Releases also need a second factor: `.github/workflows/publish.yml` only stages a release, and the maintainer approves it on npm with 2FA. |
 | OSPS-AC-02.01 | A new collaborator gets permissions by hand, or the lowest by default | Met | The repository has one maintainer and belongs to a personal account. A collaborator can only be added by the owner, by hand. Nothing grants access automatically. |
 | OSPS-AC-03.01 | Direct commits to the primary branch are prevented | Met | A ruleset on `main` requires a pull request for every change, allows squash merges only, requires three status checks, and has no bypass list. |
 | OSPS-AC-03.02 | Deleting the primary branch needs explicit confirmation | Met | The same ruleset blocks deletion of `main` and blocks force pushes. |

@@ -15,6 +15,9 @@ const REPO_URL = 'https://github.com/cameron4316/x402-oracle-server';
 // The monitor is "writing" if its newest observation is recent. Rounds take a while on a small box,
 // so the threshold is generous: a real stall is minutes of silence, not one slow round.
 export const MONITOR_STALE_AFTER_MS = 15 * 60 * 1000;
+// The signed chain digest is produced daily (cron). More than two days without a fresh one means the
+// job has stopped — a reduced state for a service whose point is a tamper-evident, pinned history.
+export const DIGEST_STALE_AFTER_MS = 48 * 60 * 60 * 1000;
 
 export interface Incident {
   date: string;
@@ -32,6 +35,9 @@ export interface StatusInput {
   targetsMonitored: number;
   latestObservationAt: string | null;
   incidents: Incident[];
+  // The newest signed chain digest, read from latest.json (its generated_at and head seq), or null
+  // when none has been produced yet.
+  digest: { signedAt: string; headSeq: number } | null;
 }
 
 export interface Status {
@@ -46,6 +52,10 @@ export interface Status {
   api: { up: true; uptimeSeconds: number };
   monitor: { healthy: boolean; targetsMonitored: number; latestObservationAt: string | null; secondsSinceLatest: number | null };
   signing: { enabled: boolean; kid: string | null };
+  // The freshness of the signed chain digest. `stale` is true when signing is on but no digest has
+  // been produced, or the newest is over DIGEST_STALE_AFTER_MS old — which also makes the whole
+  // status degraded, so a stopped digest job is visible without reading the chain-digests directory.
+  digest: { present: boolean; signedAt: string | null; headSeq: number | null; ageSeconds: number | null; stale: boolean };
   incidents: Incident[];
   links: Record<string, string>;
 }
@@ -59,9 +69,19 @@ export function buildStatus(input: StatusInput): Status {
   // Only the components this page actually checks, each stated plainly. Signing counts: unsigned
   // results cannot be independently verified, which for this service is a reduced state, not a
   // detail. The API is always up here — it is serving this page.
+  // Digest freshness. Only meaningful when signing is on: an unsigned service has no digest by
+  // design, and the 'unsigned' reason below already covers that, so don't also complain about a
+  // missing digest. A present-but-unparseable timestamp is treated as stale (freshness can't be
+  // confirmed).
+  const d = input.digest;
+  const digestAgeMs = d ? input.now - Date.parse(d.signedAt) : null;
+  const digestAgeValid = digestAgeMs !== null && Number.isFinite(digestAgeMs);
+  const digestStale = signingOn && (!d || !digestAgeValid || digestAgeMs > DIGEST_STALE_AFTER_MS);
+
   const degraded: string[] = [];
   if (!healthy) degraded.push('the monitor has not recorded an observation recently');
   if (!signingOn) degraded.push('results are being served unsigned');
+  if (digestStale) degraded.push(!d ? 'no signed chain digest has been produced' : 'the signed chain digest is stale (over 48 hours old)');
   return {
     service: 'hosannaith',
     status: degraded.length === 0 ? 'operational' : 'degraded',
@@ -71,6 +91,13 @@ export function buildStatus(input: StatusInput): Status {
     api: { up: true, uptimeSeconds: Math.round(input.apiUptimeSeconds) },
     monitor: { healthy, targetsMonitored: input.targetsMonitored, latestObservationAt: input.latestObservationAt, secondsSinceLatest },
     signing: { enabled: signingOn, kid: input.signingKid },
+    digest: {
+      present: d !== null,
+      signedAt: d ? d.signedAt : null,
+      headSeq: d ? d.headSeq : null,
+      ageSeconds: digestAgeValid ? Math.max(0, Math.round((digestAgeMs as number) / 1000)) : null,
+      stale: digestStale,
+    },
     incidents: input.incidents,
     links: {
       site: SITE_URL,
@@ -185,6 +212,7 @@ export function renderStatusPage(s: Status): string {
 <div><dt>Monitoring</dt><dd>${s.monitor.healthy ? 'Writing' : 'Delayed'}<small>last observation ${esc(ago(s.monitor.secondsSinceLatest))}</small></dd></div>
 <div><dt>Endpoints watched</dt><dd>${esc(String(s.monitor.targetsMonitored))}</dd></div>
 <div><dt>Signing</dt><dd>${s.signing.enabled ? 'On' : 'Off'}${s.signing.kid ? `<small><code>${esc(s.signing.kid)}</code></small>` : ''}</dd></div>
+<div><dt>Signed digest</dt><dd>${s.digest.present ? (s.digest.stale ? 'Stale' : 'Fresh') : 'None'}<small>${s.digest.present ? `head seq ${esc(String(s.digest.headSeq))}, signed ${esc(ago(s.digest.ageSeconds))}` : 'none produced yet'}</small></dd></div>
 </dl>
 
 <h2>Incidents</h2>
@@ -203,6 +231,24 @@ ${s.incidents.length ? `<ul class="inc">\n${incidents}\n</ul>` : '<p class="soft
 }
 
 // --- IO ---
+
+/** The newest signed digest's signing time and head seq, from latest.json. Null if none/unreadable. */
+export async function latestDigestStatus(path: string): Promise<{ signedAt: string; headSeq: number } | null> {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch {
+    return null; // no digest produced yet
+  }
+  try {
+    const d = JSON.parse(text) as { generated_at?: unknown; head?: { seq?: unknown } };
+    const signedAt = typeof d.generated_at === 'string' ? d.generated_at : null;
+    const headSeq = d.head && typeof d.head.seq === 'number' ? d.head.seq : null;
+    return signedAt !== null && headSeq !== null ? { signedAt, headSeq } : null;
+  } catch {
+    return null; // malformed digest file
+  }
+}
 
 /** The timestamp of the newest observation in a JSONL log, read from its tail. Null if none. */
 export async function latestObservationAt(path: string, tailBytes = 65536): Promise<string | null> {

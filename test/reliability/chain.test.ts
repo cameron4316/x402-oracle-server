@@ -8,8 +8,9 @@ import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import type { Observation, ObservationStore } from '../../src/checks/reliability/store.js';
 import { ApiObservationStore, JsonlObservationStore } from '../../src/checks/reliability/store.js';
-import { chainBody, GENESIS_PREV, linkHash, nextLink, verifyChain } from '../../src/checks/reliability/chain.js';
+import { chainBody, ChainVerifier, GENESIS_PREV, linkHash, nextLink, verifyChain } from '../../src/checks/reliability/chain.js';
 import { ChainedObservationStore, healTornTail, latestChainHead } from '../../src/checks/reliability/chain-store.js';
+import { breaksFingerprint, lineSha256, matchDigestBreaks } from '../../src/checks/reliability/chain-digest.js';
 
 const obs = (i: number, over: Partial<Observation> = {}): Observation => ({
   target: `https://e${i}.example/x402`,
@@ -281,4 +282,53 @@ test('ApiObservationStore reads only the history, never the one-shot log, and wr
   await api.append(obs(3));
   assert.equal(oneShot.written.length, 2, 'the append landed in the one-shot log');
   assert.equal(history.written.length, 1, 'the chained history log was never written to');
+});
+
+// --- a signed break fingerprint, not just a count, closes the gaming of a break-tolerant digest ---
+
+// Reproduce what the sign/verify scripts do: run the verifier over records, remember each break's raw
+// line, and return the count and the fingerprint the digest commits to.
+function breaksOf(records: readonly Observation[]): { count: number; fingerprint: string } {
+  const v = new ChainVerifier();
+  const lineAt = new Map<number, string>();
+  let fed = 0;
+  let captured = 0;
+  for (const r of records) {
+    const line = JSON.stringify(r);
+    v.push(r);
+    while (captured < v.breakCount) {
+      lineAt.set(fed, line);
+      captured++;
+    }
+    fed++;
+  }
+  const res = v.result();
+  const entries = res.breaks.map((b) => ({ after_seq: b.afterSeq, kind: b.kind, line_sha256: lineSha256(lineAt.get(b.at) ?? '') }));
+  return { count: res.breaks.length, fingerprint: breaksFingerprint(entries) };
+}
+
+test('a break fingerprint catches an edit the break count alone would miss', () => {
+  // A chain with one honest unchained line in the middle — exactly the store's fail-safe.
+  const base = chainOf(6);
+  base.splice(3, 0, obs(99)); // an unchained line at index 3
+  const signed = breaksOf(base);
+  assert.equal(signed.count, 1);
+  const digest = { breaks_before_head: signed.count, breaks_sha256: signed.fingerprint };
+  assert.equal(matchDigestBreaks(digest, signed.count, signed.fingerprint), 'matches');
+
+  // Case A: edit the UNCHAINED line itself. No chain hash covers it, so the count stays 1 — the count
+  // alone would still say "confirmed". The fingerprint hashes its raw line, so it is caught.
+  const a = chainOf(6);
+  a.splice(3, 0, obs(99, { latencyMs: 777 }));
+  const edited = breaksOf(a);
+  assert.equal(edited.count, 1, 'still one break by count');
+  assert.equal(matchDigestBreaks(digest, edited.count, edited.fingerprint), 'changed', 'but the fingerprint differs');
+
+  // Case B: remove the unchained line and edit a chained record. One break gone, one added, count
+  // still 1 — but it is a different break (different kind/record), so the fingerprint differs.
+  const b = chainOf(6);
+  b[3] = { ...b[3], latencyMs: 888 }; // edit a chained record's body → a hash-mismatch break
+  const swapped = breaksOf(b);
+  assert.equal(swapped.count, 1, 'still one break by count');
+  assert.equal(matchDigestBreaks(digest, swapped.count, swapped.fingerprint), 'changed', 'a different break, caught');
 });

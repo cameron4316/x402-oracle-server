@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { probeMethod, type Resolver } from '../../src/checks/reliability/monitor.js';
 import type { Observation } from '../../src/checks/reliability/store.js';
-import { classifyHeadAudit, summarizeHeadAudit } from '../../src/checks/reliability/head-audit.js';
+import { classifyHeadAudit, cleanHeader, summarizeHeadAudit } from '../../src/checks/reliability/head-audit.js';
 
 const obs = (over: Partial<Observation>): Observation => ({
   target: 'https://api.example.com/x402',
@@ -17,6 +17,23 @@ const obs = (over: Partial<Observation>): Observation => ({
   ...over,
 });
 const down = (error: string): Observation => obs({ reachable: false, httpStatus: null, demandedPayment: false, latencyMs: null, error });
+
+test('cleanHeader strips control characters and caps the length', () => {
+  assert.equal(cleanHeader(null), null);
+  assert.equal(cleanHeader(undefined), null);
+  assert.equal(cleanHeader('application/json'), 'application/json');
+  // Control chars (newlines, escapes, DEL) are removed so nothing is injected into a terminal or log.
+  assert.equal(cleanHeader('text/html\r\n\x1b[31mX\x7f'), 'text/html[31mX');
+  // Capped at 100 characters.
+  assert.equal(cleanHeader('a'.repeat(500))?.length, 100);
+});
+
+test('a flag records sanitized HEAD headers', () => {
+  const r = classifyHeadAudit('t', obs({}), obs({ httpStatus: 200, demandedPayment: false, contentType: 'application/json\r\nX', contentLength: '512' }));
+  assert.equal(r.verdict, 'served-unpaid');
+  assert.equal(r.headContentType, 'application/jsonX'); // CRLF removed
+  assert.equal(r.headContentLength, '512');
+});
 
 test('GET 402 then HEAD 402 is no bypass; HEAD 2xx is the flag', () => {
   assert.equal(classifyHeadAudit('t', obs({}), obs({})).verdict, 'asks-payment');

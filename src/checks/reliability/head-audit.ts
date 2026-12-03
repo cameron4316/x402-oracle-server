@@ -26,16 +26,35 @@ export interface HeadAuditResult {
   getStatus: number | null;
   headStatus: number | null; // null when HEAD was not attempted (GET was not 402)
   verdict: HeadVerdict;
-  // From the HEAD response, when one was reached without a redirect. A HEAD has no body, so these
-  // are the only evidence of whether the handler did paid work before the framework dropped it:
-  // content-length: 0 (or a body-less content-type) points to nothing served; a sizeable length or
-  // a JSON content-type points the other way. Diagnostic only — never conclusive on their own.
+  // From the HEAD response, when one was reached without a redirect, sanitized (cleanHeader): control
+  // characters removed and length capped, since they come from the audited server. A HEAD has no
+  // body, so these are the only evidence of whether the handler did paid work before the framework
+  // dropped it: content-length: 0 (or a body-less content-type) points to nothing served; a sizeable
+  // length or a JSON content-type points the other way. Diagnostic only — never conclusive on their own.
   headContentType?: string | null;
   headContentLength?: string | null;
   note?: string;
 }
 
 const is2xx = (s: number | null): boolean => s !== null && s >= 200 && s < 300;
+
+const MAX_HEADER_CHARS = 100;
+
+/**
+ * A response header comes from the audited server and is shown in a terminal and written to JSON, so
+ * make it safe first: drop control characters (no escape sequences, no line breaks into the log) and
+ * cap the length. Diagnostic hints like `application/json` or `512` are well within the cap.
+ */
+export function cleanHeader(v: string | null | undefined): string | null {
+  if (v == null) return null;
+  let out = '';
+  for (const ch of v) {
+    const c = ch.codePointAt(0);
+    if (c !== undefined && c >= 0x20 && c !== 0x7f) out += ch;
+    if (out.length >= MAX_HEADER_CHARS) break;
+  }
+  return out;
+}
 
 /**
  * Verdict for a target from its unpaid GET and (when GET was 402) HEAD observations.
@@ -59,7 +78,7 @@ export function classifyHeadAudit(target: string, get: Observation, head: Observ
   // A HEAD that followed a redirect is no longer a clean HEAD-vs-GET comparison: the probe follows
   // 303 by downgrading HEAD to GET (monitor.ts), and any redirect means the final response came from
   // a different URL than the gated one. A 2xx here would not be a bypass, so refuse to judge it.
-  const headHeaders = { headContentType: head.contentType ?? null, headContentLength: head.contentLength ?? null };
+  const headHeaders = { headContentType: cleanHeader(head.contentType), headContentLength: cleanHeader(head.contentLength) };
   if (head.redirects && head.redirects > 0) {
     return { target, getStatus, headStatus, verdict: 'inconclusive', ...headHeaders, note: `HEAD followed ${head.redirects} redirect(s); not comparable` };
   }

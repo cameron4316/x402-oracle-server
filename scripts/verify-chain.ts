@@ -18,7 +18,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { Observation } from '../src/checks/reliability/store.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { breaksFingerprint, ChainPrefixHasher, digestBreaks, digestHead, lineSha256, matchDigestBreaks, matchDigestHead, matchDigestPrefix } from '../src/checks/reliability/chain-digest.js';
+import { breaksFingerprint, ChainPrefixHasher, CoveredNoiseCounter, digestBreaks, digestHead, digestNoise, lineSha256, matchDigestBreaks, matchDigestHead, matchDigestNoise, matchDigestPrefix } from '../src/checks/reliability/chain-digest.js';
 import { loadKeyHistory, publishedKeySet } from '../src/attest/keyset.js';
 import { verifyAttestation } from '../src/attest/verify.js';
 
@@ -61,6 +61,7 @@ stream.on('error', (err) => {
 
 const verifier = new ChainVerifier();
 const prefix = new ChainPrefixHasher();
+const noise = new CoveredNoiseCounter();
 let lines = 0;
 let malformed = 0;
 let hashAtDigestSeq: string | undefined;
@@ -69,8 +70,9 @@ let fed = 0; // records fed to the verifier; equals the index it assigns each br
 const lineAt = new Map<number, string>(); // raw line of each record that caused a break, by index
 let capturedBreaks = 0;
 for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+  const blank = !line.trim();
   let record: Observation | null = null;
-  if (line.trim()) {
+  if (!blank) {
     lines++;
     try {
       record = JSON.parse(line) as Observation;
@@ -81,6 +83,8 @@ for await (const line of createInterface({ input: stream, crlfDelay: Infinity })
   }
   // Recompute the prefix commitment the same way the signer did.
   prefix.observe(line, !!record?.chain);
+  // Count non-JSON lines in the covered range, stopping at the digest's head record (same as signer).
+  if (!blank) noise.observe(!!record?.chain, record === null, digestSeq !== null && !!record?.chain && record.chain!.seq === digestSeq);
   if (!record) continue;
   verifier.push(record);
   while (capturedBreaks < verifier.breakCount) {
@@ -161,9 +165,18 @@ if (digest) {
     );
     process.exit(1);
   }
+  // And confirm the count of non-JSON lines in the covered range is unchanged — catching garbage
+  // inserted into or removed from the covered history. 'absent' means an older digest without the
+  // field; it is not failed, just noted.
+  const noiseMatch = matchDigestNoise(digest, noise.result());
+  if (noiseMatch === 'changed') {
+    console.error(`Digest head matches, but the covered history now has ${noise.result()} non-JSON line(s), not the ${digestNoise(digest)} signed — lines were inserted or removed since signing.`);
+    process.exit(1);
+  }
   const prefixNote = prefixMatch === 'malformed' ? ' (no prefix commitment)' : '';
   const breakNote = breaksMatch === 'malformed' ? ' (no break fingerprint)' : coveredBreaks.length > 0 ? `, past ${coveredBreaks.length} break(s) that were there when it was signed` : '';
-  console.log(`Digest confirmed: signed by ${sig.kid}; seq ${digestSeq} still has the digest's hash, the pre-chain prefix is unchanged${prefixNote}${breakNote}. The history up to there was not rewritten after signing.`);
+  const noiseNote = noiseMatch === 'absent' ? ' (no non-JSON-line count)' : '';
+  console.log(`Digest confirmed: signed by ${sig.kid}; seq ${digestSeq} still has the digest's hash, the pre-chain prefix is unchanged${prefixNote}${breakNote}${noiseNote}. The history up to there was not rewritten after signing.`);
   process.exit(0);
 }
 process.exit(v.ok ? 0 : 1);

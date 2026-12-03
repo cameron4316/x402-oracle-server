@@ -75,6 +75,9 @@ export interface ChainDigestBody {
   // line behind one.
   breaks_before_head: number;
   breaks_sha256: string;
+  // Count of non-JSON lines in the covered range (first chained record .. head). Optional on read for
+  // backward-compatibility: a digest signed before this field existed simply isn't checked for it.
+  noise_before_head?: number;
 }
 
 export function buildChainDigestBody(input: {
@@ -85,6 +88,7 @@ export function buildChainDigestBody(input: {
   prefix: ChainPrefixCommitment;
   breaks: number;
   breaksSha256: string;
+  noise: number;
 }): ChainDigestBody {
   return {
     type: CHAIN_DIGEST_TYPE,
@@ -96,6 +100,7 @@ export function buildChainDigestBody(input: {
     prefix: { lines: input.prefix.lines, sha256: input.prefix.sha256 },
     breaks_before_head: input.breaks,
     breaks_sha256: input.breaksSha256,
+    noise_before_head: input.noise,
   };
 }
 
@@ -123,6 +128,45 @@ export class ChainPrefixHasher {
   result(): ChainPrefixCommitment {
     this.done = true;
     return { lines: this.lines, sha256: this.h.digest('hex') };
+  }
+}
+
+/**
+ * Counts non-JSON lines that sit in the COVERED range — between the first chained record and the head
+ * — and so are not covered by the chain (the verifier skips them), the break fingerprint (those are
+ * valid-JSON records), or the prefix commitment (that is only the lines before the chain). They are
+ * harmless (no reader treats a non-JSON line as an observation), but signing their count lets a later
+ * check catch garbage inserted into or removed from the covered history.
+ *
+ * Feed every NON-BLANK line in order (skip blank lines before calling). `isChainedRecord` is true for
+ * a line that parses as a chained observation; `isNonJson` is true for a line that does not parse as
+ * JSON. `isHead` marks the chained record the digest commits to — counting stops after it, so noise
+ * appended later (as the log grows) never changes an earlier digest's count. Non-JSON lines before the
+ * first chained record are the prefix's concern and are not counted here.
+ */
+export class CoveredNoiseCounter {
+  private firstChained = false;
+  private pending = 0; // noise since the last chained record; flushed only when another chained record follows
+  private total = 0;
+  private stopped = false;
+
+  observe(isChainedRecord: boolean, isNonJson: boolean, isHead = false): void {
+    if (this.stopped) return;
+    if (isNonJson) {
+      if (this.firstChained) this.pending++; // tentatively in range; counts only if a chained record follows
+      return;
+    }
+    if (isChainedRecord) {
+      if (this.firstChained) this.total += this.pending;
+      else this.firstChained = true; // noise before the first chained line is prefix, not covered-range noise
+      this.pending = 0;
+      if (isHead) this.stopped = true; // the digest's head: don't count anything after it
+    }
+    // a valid-JSON but unchained observation is neither noise nor a flush point
+  }
+
+  result(): number {
+    return this.total;
   }
 }
 
@@ -190,4 +234,21 @@ export function matchDigestBreaks(digest: unknown, actualBreaksBeforeHead: numbe
   const signedFingerprint = digestBreaksSha256(digest);
   if (signedCount === null || signedFingerprint === null) return 'malformed';
   return signedCount === actualBreaksBeforeHead && signedFingerprint === actualFingerprint ? 'matches' : 'changed';
+}
+
+/** The signed non-JSON-line count of a digest, or null if it carries none. */
+export function digestNoise(value: unknown): number | null {
+  if (!value || typeof value !== 'object') return null;
+  const n = (value as Partial<ChainDigestBody>).noise_before_head;
+  return typeof n === 'number' ? n : null;
+}
+
+/**
+ * Does the count of non-JSON lines in the covered range still match what was signed? 'absent' when the
+ * digest predates this field — the verifier does not fail an older digest, it just can't check this.
+ */
+export function matchDigestNoise(digest: unknown, actualNoise: number): 'matches' | 'changed' | 'absent' {
+  const signed = digestNoise(digest);
+  if (signed === null) return 'absent';
+  return signed === actualNoise ? 'matches' : 'changed';
 }

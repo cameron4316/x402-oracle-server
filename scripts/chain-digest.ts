@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { loadSigner } from '../src/attest/keyset.js';
 import { attest } from '../src/attest/sign.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, lineSha256 } from '../src/checks/reliability/chain-digest.js';
+import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, CoveredNoiseCounter, lineSha256 } from '../src/checks/reliability/chain-digest.js';
 import type { Observation } from '../src/checks/reliability/store.js';
 
 function arg(name: string, fallback: string): string {
@@ -41,13 +41,15 @@ if (!signer) {
 
 const verifier = new ChainVerifier();
 const prefix = new ChainPrefixHasher();
+const noise = new CoveredNoiseCounter();
 let coversUpTo: string | null = null;
 const lineAt = new Map<number, string>(); // raw line of each record that caused a break, by index
 let fed = 0;
 let capturedBreaks = 0;
 for await (const line of createInterface({ input: createReadStream(logPath, 'utf8'), crlfDelay: Infinity })) {
+  const blank = !line.trim();
   let record: Observation | null = null;
-  if (line.trim()) {
+  if (!blank) {
     try {
       record = JSON.parse(line) as Observation;
     } catch {
@@ -56,6 +58,8 @@ for await (const line of createInterface({ input: createReadStream(logPath, 'utf
   }
   // Commit to every raw line before the first chained record, so the unchained prefix is pinned too.
   prefix.observe(line, !!record?.chain);
+  // Count non-JSON lines inside the covered range (signer: no head, so it counts to the last chained).
+  if (!blank) noise.observe(!!record?.chain, record === null);
   if (!record) continue;
   verifier.push(record);
   // Any break(s) this record just produced are at index `fed`; remember its raw line to fingerprint.
@@ -87,6 +91,7 @@ const body = buildChainDigestBody({
   prefix: prefix.result(),
   breaks: v.breaks.length,
   breaksSha256: breaksFingerprint(breakEntries),
+  noise: noise.result(),
 });
 const digest = attest(signer, body);
 const json = JSON.stringify(digest, null, 2);

@@ -1,0 +1,127 @@
+// src/checks/reliability/chain-digest.ts: the signed-digest body, reading a digest's head, matching
+// it against the chain, and a full sign-then-verify roundtrip.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync } from 'node:crypto';
+import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, CHAIN_DIGEST_TYPE, digestBreaks, digestBreaksSha256, digestHead, digestPrefix, matchDigestBreaks, matchDigestHead, matchDigestPrefix } from '../../src/checks/reliability/chain-digest.js';
+import { CHAIN_VERSION } from '../../src/checks/reliability/chain.js';
+import { attest, createSigner } from '../../src/attest/sign.js';
+import { publicJwk, thumbprint } from '../../src/attest/keys.js';
+import { verifyAttestation, type KeySet } from '../../src/attest/verify.js';
+
+// Prefix commitment over no unchained lines (chaining was on from the first observation).
+const EMPTY_PREFIX = { lines: 0, sha256: createHash('sha256').digest('hex') };
+// Break fingerprint over no breaks (an intact chain).
+const NO_BREAKS = breaksFingerprint([]);
+
+test('the digest body carries the head, the version, the counts, and the prefix commitment', () => {
+  const body = buildChainDigestBody({ head: { seq: 1200, hash: 'abc' }, chained: 1201, firstSeq: 0, coversUpTo: '2026-12-02T18:00:00.000Z', prefix: EMPTY_PREFIX, breaks: 0, breaksSha256: NO_BREAKS });
+  assert.equal(body.type, CHAIN_DIGEST_TYPE);
+  assert.equal(body.chain_version, CHAIN_VERSION);
+  assert.deepEqual(body.head, { seq: 1200, hash: 'abc' });
+  assert.equal(body.chained, 1201);
+  assert.equal(body.first_seq, 0);
+  assert.equal(body.covers_up_to, '2026-12-02T18:00:00.000Z');
+  assert.deepEqual(body.prefix, EMPTY_PREFIX);
+  assert.equal(body.breaks_before_head, 0);
+  assert.equal(body.breaks_sha256, NO_BREAKS);
+});
+
+test('breaksFingerprint changes with after_seq, kind, or the line hash', () => {
+  const base = [{ after_seq: 2, kind: 'unchained' as const, line_sha256: 'aaa' }];
+  const fp = breaksFingerprint(base);
+  assert.equal(breaksFingerprint([{ after_seq: 2, kind: 'unchained', line_sha256: 'aaa' }]), fp, 'same input, same fingerprint');
+  assert.notEqual(breaksFingerprint([{ after_seq: 3, kind: 'unchained', line_sha256: 'aaa' }]), fp, 'after_seq changed');
+  assert.notEqual(breaksFingerprint([{ after_seq: 2, kind: 'hash-mismatch', line_sha256: 'aaa' }]), fp, 'kind changed');
+  assert.notEqual(breaksFingerprint([{ after_seq: 2, kind: 'unchained', line_sha256: 'bbb' }]), fp, 'line hash changed');
+  assert.notEqual(breaksFingerprint([]), fp, 'empty vs non-empty');
+});
+
+test('matchDigestBreaks compares both the count and the fingerprint', () => {
+  // A digest signed over a chain that had 1 break up to its head stays verifiable, but only if the
+  // breaks are the SAME ones — same count and same fingerprint.
+  const fp = breaksFingerprint([{ after_seq: 4, kind: 'unchained', line_sha256: 'L1' }]);
+  const digest = buildChainDigestBody({ head: { seq: 9, hash: 'h' }, chained: 9, firstSeq: 0, coversUpTo: null, prefix: EMPTY_PREFIX, breaks: 1, breaksSha256: fp });
+  assert.equal(digestBreaks(digest), 1);
+  assert.equal(digestBreaksSha256(digest), fp);
+  assert.equal(matchDigestBreaks(digest, 1, fp), 'matches'); // same break, still the only one
+  assert.equal(matchDigestBreaks(digest, 2, breaksFingerprint([])), 'changed'); // a new break appeared
+  const swapped = breaksFingerprint([{ after_seq: 4, kind: 'hash-mismatch', line_sha256: 'L2' }]);
+  assert.equal(matchDigestBreaks(digest, 1, swapped), 'changed'); // same count, a DIFFERENT break
+  assert.equal(matchDigestBreaks({ type: 'nope' }, 0, NO_BREAKS), 'malformed');
+});
+
+test('digestHead reads a well-formed digest and rejects anything else', () => {
+  assert.deepEqual(digestHead(buildChainDigestBody({ head: { seq: 5, hash: 'h' }, chained: 6, firstSeq: 0, coversUpTo: null, prefix: EMPTY_PREFIX, breaks: 0, breaksSha256: NO_BREAKS })), { seq: 5, hash: 'h' });
+  assert.equal(digestHead({ type: 'something-else', head: { seq: 5, hash: 'h' } }), null);
+  assert.equal(digestHead({ type: CHAIN_DIGEST_TYPE, head: { seq: 'x', hash: 'h' } }), null);
+  assert.equal(digestHead(null), null);
+  assert.equal(digestHead('x'), null);
+});
+
+test('matchDigestHead compares the committed head with what the chain actually has', () => {
+  const digest = buildChainDigestBody({ head: { seq: 10, hash: 'HEADHASH' }, chained: 11, firstSeq: 0, coversUpTo: null, prefix: EMPTY_PREFIX, breaks: 0, breaksSha256: NO_BREAKS });
+  assert.equal(matchDigestHead(digest, 'HEADHASH'), 'matches');
+  assert.equal(matchDigestHead(digest, 'DIFFERENT'), 'rewritten'); // seq 10 now hashes to something else
+  assert.equal(matchDigestHead(digest, undefined), 'absent'); // chain never reached seq 10
+  assert.equal(matchDigestHead({ type: 'nope' }, 'HEADHASH'), 'malformed');
+});
+
+test('ChainPrefixHasher counts and hashes only the lines before the first chained record', () => {
+  const h = new ChainPrefixHasher();
+  h.observe('{"old":1}', false); // unchained prefix line
+  h.observe('{"old":2}', false); // unchained prefix line
+  h.observe('{"chain":{"seq":0}}', true); // first chained line: ends the prefix
+  h.observe('{"chain":{"seq":1}}', true); // chained: not part of the prefix
+  const got = h.result();
+  assert.equal(got.lines, 2);
+  const expected = createHash('sha256').update('{"old":1}\n').update('{"old":2}\n').digest('hex');
+  assert.equal(got.sha256, expected);
+
+  // A log chained from the very first line has an empty prefix.
+  const none = new ChainPrefixHasher();
+  none.observe('{"chain":{"seq":0}}', true);
+  assert.deepEqual(none.result(), EMPTY_PREFIX);
+});
+
+test('matchDigestPrefix detects an altered pre-chain prefix', () => {
+  const prefix = { lines: 2, sha256: 'PREFIXHASH' };
+  const digest = buildChainDigestBody({ head: { seq: 3, hash: 'h' }, chained: 4, firstSeq: 0, coversUpTo: null, prefix, breaks: 0, breaksSha256: NO_BREAKS });
+  assert.deepEqual(digestPrefix(digest), prefix);
+  assert.equal(matchDigestPrefix(digest, { lines: 2, sha256: 'PREFIXHASH' }), 'matches');
+  assert.equal(matchDigestPrefix(digest, { lines: 2, sha256: 'DIFFERENT' }), 'altered'); // same count, changed bytes
+  assert.equal(matchDigestPrefix(digest, { lines: 3, sha256: 'PREFIXHASH' }), 'altered'); // a line was added/removed
+  assert.equal(matchDigestPrefix({ type: 'nope' }, { lines: 0, sha256: 'x' }), 'malformed');
+});
+
+test('a signed digest verifies against the published key and survives extraction', () => {
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const signer = createSigner(privateKey);
+  const jwk = publicJwk(privateKey);
+  const keySet: KeySet = { keys: [{ ...jwk, kid: thumbprint(jwk), alg: 'ES256', use: 'sig', status: 'active' }], revoked_keys: [] };
+
+  const digest = attest(signer, buildChainDigestBody({ head: { seq: 42, hash: 'deadbeef' }, chained: 43, firstSeq: 0, coversUpTo: '2026-12-02T00:00:00.000Z', prefix: EMPTY_PREFIX, breaks: 0, breaksSha256: NO_BREAKS }));
+  assert.equal(verifyAttestation(digest, keySet).ok, true);
+
+  // Tampering with the committed head breaks the signature.
+  const edited = JSON.parse(JSON.stringify(digest));
+  edited.head.hash = 'cafebabe';
+  assert.equal(verifyAttestation(edited, keySet).ok, false);
+
+  // So does tampering with the prefix commitment — it is part of the signed body.
+  const editedPrefix = JSON.parse(JSON.stringify(digest));
+  editedPrefix.prefix.lines = 7;
+  assert.equal(verifyAttestation(editedPrefix, keySet).ok, false);
+
+  // And the break count and fingerprint are signed too: neither can be changed after the fact.
+  const editedBreaks = JSON.parse(JSON.stringify(digest));
+  editedBreaks.breaks_before_head = 3;
+  assert.equal(verifyAttestation(editedBreaks, keySet).ok, false);
+  const editedFp = JSON.parse(JSON.stringify(digest));
+  editedFp.breaks_sha256 = 'deadbeef';
+  assert.equal(verifyAttestation(editedFp, keySet).ok, false);
+
+  // A digest signed by another key does not verify against this key set.
+  const other = createSigner(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey);
+  assert.equal(verifyAttestation(attest(other, buildChainDigestBody({ head: { seq: 1, hash: 'h' }, chained: 2, firstSeq: 0, coversUpTo: null, prefix: EMPTY_PREFIX, breaks: 0, breaksSha256: NO_BREAKS })), keySet).ok, false);
+});

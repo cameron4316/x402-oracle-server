@@ -204,9 +204,17 @@ A **signed daily digest** commits to the chain head: `scripts/chain-digest.ts` s
 `{ seq, hash }` — and a commitment to the unchained lines before the chain, so the pre-chain history
 is pinned too — with the oracle key, and the API serves it at `/chain/latest.json` and
 `/chain/<YYYY-MM-DD>.json`. Each day's dated digest is immutable: once written it is never
-overwritten. Check a digest against the log with `scripts/verify-chain.ts --digest <file>` (it
-verifies the signature against the published keys, the committed head against the chain, and the
-prefix commitment against the pre-chain lines).
+overwritten. The digest also records how many breaks the chain had up to that head, so a single
+unavoidable break (the store writes one unchained line if a write cannot be chained, and an
+append-only log can never undo it) does not stop digests from being produced or checked: a later
+check confirms no *new* break appeared in the covered history.
+
+Check a digest against the log with `scripts/verify-chain.ts --digest <file>` (it verifies the
+signature against the published keys, the committed head against the chain, the prefix commitment
+against the pre-chain lines, and the break count). Checking needs the observation log itself, which
+is **not public** — the digest alone is not enough. To verify independently, a third party uses a
+copy of the log: the operator shares it (or a byte-for-byte copy) with an auditor on request. The
+digest is what lets them trust that copy is the real history; it is not a substitute for it.
 
 Who can check a digest, and what it is still worth trusting: anyone who **recorded a copy of a
 digest at the time** — a monitored operator, an auditor, the Foundation, or an agent that saved
@@ -218,6 +226,12 @@ principle, produce a digest and backdate the file. Removing that last bit of tru
 timestamping service such as [OpenTimestamps](https://opentimestamps.org/) (anchored in Bitcoin) or
 anchoring it on Algorand. Those are planned; until then, a third party's own recorded copy is the
 strongest check.
+
+These digests assume the observation log is a single, never-rotated, append-only file: the chain
+runs continuously and the prefix commitment hashes the lines before it. Rotating or splitting the
+log would break both. When the store moves to a rotated or multi-file layout (or SQLite/Postgres,
+as planned), the chain must continue across files — carrying the head from one into the next — and
+the prefix commitment must be redefined for that layout; neither is handled today.
 
 ---
 

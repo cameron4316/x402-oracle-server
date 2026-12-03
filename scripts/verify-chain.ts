@@ -18,7 +18,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { Observation } from '../src/checks/reliability/store.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { ChainPrefixHasher, digestHead, matchDigestHead, matchDigestPrefix } from '../src/checks/reliability/chain-digest.js';
+import { ChainPrefixHasher, digestBreaks, digestHead, matchDigestBreaks, matchDigestHead, matchDigestPrefix } from '../src/checks/reliability/chain-digest.js';
 import { loadKeyHistory, publishedKeySet } from '../src/attest/keyset.js';
 import { verifyAttestation } from '../src/attest/verify.js';
 
@@ -64,6 +64,8 @@ const prefix = new ChainPrefixHasher();
 let lines = 0;
 let malformed = 0;
 let hashAtDigestSeq: string | undefined;
+let digestRecordIndex: number | null = null; // the verifier index of the record at the digest's seq
+let fed = 0; // records fed to the verifier; equals the index it assigns each break
 for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
   let record: Observation | null = null;
   if (line.trim()) {
@@ -79,7 +81,11 @@ for await (const line of createInterface({ input: stream, crlfDelay: Infinity })
   prefix.observe(line, !!record?.chain);
   if (!record) continue;
   verifier.push(record);
-  if (digestSeq !== null && record.chain && record.chain.seq === digestSeq) hashAtDigestSeq = record.chain.hash;
+  if (digestSeq !== null && record.chain && record.chain.seq === digestSeq) {
+    hashAtDigestSeq = record.chain.hash;
+    digestRecordIndex = fed;
+  }
+  fed++;
 }
 
 const v = verifier.result();
@@ -95,19 +101,22 @@ if (headOnly) {
 }
 
 if (malformed > 0) console.warn(`note: ${malformed} line(s) were not valid JSON and were skipped.`);
-if (v.chained === 0 && v.ok) {
+if (v.chained === 0 && !digest) {
   console.log(`No chained observations in ${logPath} (${lines} line(s)). The chain begins once the monitor runs with chaining on.`);
   process.exit(0);
 }
-if (!v.ok) {
+
+// Report the chain's own integrity either way. A break no longer stops a digest from being checked:
+// a digest committed to a head before a break, or to a chain that already had breaks when it was
+// signed, is still verifiable below.
+if (v.ok) {
+  console.log(`Chain intact: ${v.chained} link(s), seq ${v.firstSeq}..${v.head ? v.head.seq : '-'}.`);
+  if (v.head) console.log(`Head: seq ${v.head.seq}, hash ${v.head.hash}`);
+} else {
   console.error(`Chain BROKEN: ${v.breaks.length} break(s), ${v.chained} link(s) verified across the intact segments.`);
   for (const b of v.breaks) console.error(`  record ${b.at} (after seq ${b.afterSeq ?? 'none'}): ${b.reason}`);
   console.error(`Last verified link: ${v.head ? `seq ${v.head.seq}, hash ${v.head.hash}` : 'none'}.`);
-  process.exit(1);
 }
-
-console.log(`Chain intact: ${v.chained} link(s), seq ${v.firstSeq}..${v.head!.seq}.`);
-console.log(`Head: seq ${v.head!.seq}, hash ${v.head!.hash}`);
 
 if (digest) {
   const sig = verifyAttestation(digest, publishedKeySet(loadKeyHistory()));
@@ -132,8 +141,19 @@ if (digest) {
     console.error(`Digest head matches, but the unchained lines BEFORE the chain were altered since signing (the digest committed to ${(digest as { prefix?: { lines?: number } }).prefix?.lines} prefix line(s)).`);
     process.exit(1);
   }
-  const prefixNote = prefixMatch === 'malformed' ? ' (digest carries no prefix commitment)' : '';
-  console.log(`Digest confirmed: signed by ${sig.kid}; the chain still has seq ${digestSeq} with the digest's hash, and the pre-chain prefix is unchanged${prefixNote}. The history up to there was not rewritten.`);
+  // And confirm no NEW break appeared in the history up to the digest's head since it was signed. A
+  // break before the head that was already there when signed is fine (its count was signed in); a
+  // break that grew the count means part of the covered history was altered.
+  const cut = digestRecordIndex ?? -1;
+  const breaksBeforeHead = v.breaks.filter((b) => b.at <= cut).length;
+  const breaksMatch = matchDigestBreaks(digest, breaksBeforeHead);
+  if (breaksMatch === 'changed') {
+    console.error(`Digest head matches, but the history up to it now has ${breaksBeforeHead} break(s), not the ${digestBreaks(digest)} signed — part of the covered history was altered since signing.`);
+    process.exit(1);
+  }
+  const prefixNote = prefixMatch === 'malformed' ? ' (no prefix commitment)' : '';
+  const breakNote = breaksMatch === 'malformed' ? ' (no break count)' : breaksBeforeHead > 0 ? `, past ${breaksBeforeHead} break(s) that were there when it was signed` : '';
+  console.log(`Digest confirmed: signed by ${sig.kid}; seq ${digestSeq} still has the digest's hash, the pre-chain prefix is unchanged${prefixNote}${breakNote}. The history up to there was not rewritten after signing.`);
   process.exit(0);
 }
-process.exit(0);
+process.exit(v.ok ? 0 : 1);

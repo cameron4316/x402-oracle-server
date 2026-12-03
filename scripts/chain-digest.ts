@@ -5,9 +5,14 @@
 //     node_modules/.bin/tsx scripts/chain-digest.ts [--log data/observations.jsonl] \
 //     [--dir data/chain-digests] [--date YYYY-MM-DD] [--out <file>]
 //
-// It streams the log, refuses to sign unless the chain is intact, signs { head, chained, ... } with
-// the oracle key, and writes <dir>/<date>.json and <dir>/latest.json (and --out, if given). The API
-// serves the directory at /chain/latest.json and /chain/<date>.json.
+// It streams the log, signs { head, chained, breaks_before_head, ... } with the oracle key, and
+// writes <dir>/<date>.json and <dir>/latest.json (and --out, if given). The API serves the directory
+// at /chain/latest.json and /chain/<date>.json.
+//
+// It signs even when the chain has a break — the store writes one unchained line if a write cannot be
+// chained, and the append-only log can never undo it, so refusing on any break would stop digests for
+// good. The signed break count lets a later check confirm no NEW break appeared in the covered
+// history instead. It still refuses only when there is no chained head to sign at all.
 import { config as loadEnv } from 'dotenv';
 loadEnv();
 import { createReadStream, mkdirSync, writeFileSync } from 'node:fs';
@@ -54,16 +59,17 @@ for await (const line of createInterface({ input: createReadStream(logPath, 'utf
 }
 
 const v = verifier.result();
-if (v.chained === 0) {
+if (v.chained === 0 || !v.head) {
   console.error(`chain-digest: no chained observations in ${logPath}; nothing to sign yet.`);
   process.exit(1);
 }
-if (!v.ok || !v.head) {
-  console.error(`chain-digest: the chain is broken at record ${v.breakAt} (${v.reason}); refusing to sign a broken chain.`);
-  process.exit(1);
+if (!v.ok) {
+  // Sign anyway, recording the break count. A break is a permanent fact of an append-only log; the
+  // digest's job is to let a later check tell whether anything NEW changed, not to require perfection.
+  console.error(`chain-digest: note — the chain has ${v.breaks.length} break(s) (first at record ${v.breakAt}: ${v.reason}); signing the head with that break count.`);
 }
 
-const body = buildChainDigestBody({ head: v.head, chained: v.chained, firstSeq: v.firstSeq, coversUpTo, prefix: prefix.result() });
+const body = buildChainDigestBody({ head: v.head, chained: v.chained, firstSeq: v.firstSeq, coversUpTo, prefix: prefix.result(), breaks: v.breaks.length });
 const digest = attest(signer, body);
 const json = JSON.stringify(digest, null, 2);
 
@@ -83,5 +89,5 @@ try {
 writeFileSync(join(dir, 'latest.json'), json);
 if (outPath) writeFileSync(outPath, json);
 
-console.log(`Signed digest for ${date}: head seq ${v.head.seq}, hash ${v.head.hash} (${v.chained} links), key ${signer.kid}.`);
+console.log(`Signed digest for ${date}: head seq ${v.head.seq}, hash ${v.head.hash} (${v.chained} links, ${v.breaks.length} break(s)), key ${signer.kid}.`);
 console.log(`Wrote ${dated} and ${join(dir, 'latest.json')}${outPath ? ` and ${outPath}` : ''}.`);

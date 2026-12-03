@@ -40,6 +40,12 @@ export interface ChainDigestBody {
   first_seq: number | null; // seq of the first chained observation (genesis is 0)
   covers_up_to: string | null; // the `at` of the last chained observation
   prefix: ChainPrefixCommitment; // commitment to the unchained lines before the chain
+  // How many breaks the chain had up to this head when it was signed. A single unchained line — the
+  // store's own fail-safe when a write cannot be chained — is a permanent break the log cannot undo.
+  // Signing the break count lets the digest still be made and still be checked afterwards: a later
+  // verification confirms no NEW break appeared in the history up to the head, rather than refusing
+  // outright the moment one unavoidable break exists.
+  breaks_before_head: number;
 }
 
 export function buildChainDigestBody(input: {
@@ -48,6 +54,7 @@ export function buildChainDigestBody(input: {
   firstSeq: number | null;
   coversUpTo: string | null;
   prefix: ChainPrefixCommitment;
+  breaks: number;
 }): ChainDigestBody {
   return {
     type: CHAIN_DIGEST_TYPE,
@@ -57,6 +64,7 @@ export function buildChainDigestBody(input: {
     first_seq: input.firstSeq,
     covers_up_to: input.coversUpTo,
     prefix: { lines: input.prefix.lines, sha256: input.prefix.sha256 },
+    breaks_before_head: input.breaks,
   };
 }
 
@@ -122,4 +130,23 @@ export function matchDigestHead(digest: unknown, actualHashAtSeq: string | undef
   if (!head) return 'malformed';
   if (actualHashAtSeq === undefined) return 'absent';
   return actualHashAtSeq === head.hash ? 'matches' : 'rewritten';
+}
+
+/** The signed break count of a well-formed digest, or null if it carries none. */
+export function digestBreaks(value: unknown): number | null {
+  if (!value || typeof value !== 'object') return null;
+  const b = (value as Partial<ChainDigestBody>).breaks_before_head;
+  return typeof b === 'number' ? b : null;
+}
+
+/**
+ * Does the number of breaks in the history up to the digest's head still match what was signed? Even
+ * on a chain with a break, a digest stays checkable: if `actualBreaksBeforeHead` (breaks at records up
+ * to and including the digest's head) equals the signed count, no NEW break was introduced in that
+ * stretch since signing; if it grew, part of the history the digest covers was altered.
+ */
+export function matchDigestBreaks(digest: unknown, actualBreaksBeforeHead: number): 'matches' | 'changed' | 'malformed' {
+  const signed = digestBreaks(digest);
+  if (signed === null) return 'malformed';
+  return signed === actualBreaksBeforeHead ? 'matches' : 'changed';
 }

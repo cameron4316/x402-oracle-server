@@ -163,7 +163,10 @@ test('a target with 50% downtime in its history is not marked as passing', async
   assert.ok((result.score as number) < 90, 'a 50% downtime target should not pass');
 });
 
-test('re-querying a one-shot target later reads its new history instead of probing again', async () => {
+test('re-querying a fresh target is another one-shot until the monitor records it', async () => {
+  // Second review decision: the one-shot log is a record only, never read for scoring
+  // (ApiObservationStore reads the chained history alone). So a repeat query before the monitor's
+  // next round probes again — a fresh one-shot — rather than reading the earlier one-shot back.
   const target = 'https://fresh.example/repeat-query';
 
   const first = mockFetch(402);
@@ -174,10 +177,16 @@ test('re-querying a one-shot target later reads its new history instead of probi
   const second = mockFetch(402);
   const secondResult = await reliabilityCheck.run(target);
   second.restore();
+  assert.equal(second.callCount(), 1, 'no monitor history yet, so the second query is another one-shot');
+  assert.equal(secondResult.detail.confidence, 'one-shot');
 
-  assert.equal(second.callCount(), 0, 'the second query should read history, not probe again');
-  assert.equal(secondResult.detail.confidence, 'history');
-  assert.equal(secondResult.score, null, 'still below MIN_OBSERVATIONS, but now history-backed');
+  // Once the monitor has recorded the target in the chained history, scoring reads from it.
+  seedHistory(target, 10);
+  const third = mockFetch(402);
+  const thirdResult = await reliabilityCheck.run(target);
+  third.restore();
+  assert.equal(third.callCount(), 0, 'with monitor history, no live probe');
+  assert.equal(thirdResult.detail.confidence, 'history');
 });
 
 test('real check results (one-shot and history) match the published JSON Schema', async () => {

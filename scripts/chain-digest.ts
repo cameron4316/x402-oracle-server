@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { loadSigner } from '../src/attest/keyset.js';
 import { attest } from '../src/attest/sign.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { buildChainDigestBody, ChainPrefixHasher } from '../src/checks/reliability/chain-digest.js';
+import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, lineSha256 } from '../src/checks/reliability/chain-digest.js';
 import type { Observation } from '../src/checks/reliability/store.js';
 
 function arg(name: string, fallback: string): string {
@@ -42,6 +42,9 @@ if (!signer) {
 const verifier = new ChainVerifier();
 const prefix = new ChainPrefixHasher();
 let coversUpTo: string | null = null;
+const lineAt = new Map<number, string>(); // raw line of each record that caused a break, by index
+let fed = 0;
+let capturedBreaks = 0;
 for await (const line of createInterface({ input: createReadStream(logPath, 'utf8'), crlfDelay: Infinity })) {
   let record: Observation | null = null;
   if (line.trim()) {
@@ -55,7 +58,13 @@ for await (const line of createInterface({ input: createReadStream(logPath, 'utf
   prefix.observe(line, !!record?.chain);
   if (!record) continue;
   verifier.push(record);
+  // Any break(s) this record just produced are at index `fed`; remember its raw line to fingerprint.
+  while (capturedBreaks < verifier.breakCount) {
+    lineAt.set(fed, line);
+    capturedBreaks++;
+  }
   if (record.chain && typeof record.at === 'string') coversUpTo = record.at;
+  fed++;
 }
 
 const v = verifier.result();
@@ -64,12 +73,21 @@ if (v.chained === 0 || !v.head) {
   process.exit(1);
 }
 if (!v.ok) {
-  // Sign anyway, recording the break count. A break is a permanent fact of an append-only log; the
-  // digest's job is to let a later check tell whether anything NEW changed, not to require perfection.
-  console.error(`chain-digest: note — the chain has ${v.breaks.length} break(s) (first at record ${v.breakAt}: ${v.reason}); signing the head with that break count.`);
+  // Sign anyway, recording the breaks (count and fingerprint). A break is a permanent fact of an
+  // append-only log; the digest's job is to let a later check tell whether anything NEW changed.
+  console.error(`chain-digest: note — the chain has ${v.breaks.length} break(s) (first at record ${v.breakAt}: ${v.reason}); signing the head with the full break fingerprint.`);
 }
 
-const body = buildChainDigestBody({ head: v.head, chained: v.chained, firstSeq: v.firstSeq, coversUpTo, prefix: prefix.result(), breaks: v.breaks.length });
+const breakEntries = v.breaks.map((b) => ({ after_seq: b.afterSeq, kind: b.kind, line_sha256: lineSha256(lineAt.get(b.at) ?? '') }));
+const body = buildChainDigestBody({
+  head: v.head,
+  chained: v.chained,
+  firstSeq: v.firstSeq,
+  coversUpTo,
+  prefix: prefix.result(),
+  breaks: v.breaks.length,
+  breaksSha256: breaksFingerprint(breakEntries),
+});
 const digest = attest(signer, body);
 const json = JSON.stringify(digest, null, 2);
 

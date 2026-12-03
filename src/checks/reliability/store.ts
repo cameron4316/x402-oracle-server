@@ -19,6 +19,11 @@ export interface Observation {
   acceptedNetworks?: string[]; // accepts[].network exactly as sent, never normalized on write
   hasBazaarExtension?: boolean; // v2 extensions.bazaar present (discovery only, never scored)
   redirects?: number; // redirects followed to reach the final response, when any
+  // Captured ONLY by the read-only HEAD-bypass audit (head-audit.ts), never the monitor, so a
+  // monitor observation's shape is unchanged. They let an operator judge whether a HEAD that
+  // answered 2xx would have carried a body.
+  contentType?: string | null;
+  contentLength?: string | null;
 }
 
 export interface ObservationStore {

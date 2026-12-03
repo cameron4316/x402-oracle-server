@@ -6,6 +6,7 @@ dist
 data/*.jsonl
 data/targets.json
 data/target-state.json
+data/head-audit.json
 reports/
 *.bak*
 # attestation signing keys never belong in the repo (public keys live in attest/jwks-history.json)

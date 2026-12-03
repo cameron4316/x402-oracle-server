@@ -68,7 +68,8 @@ const SECTIONS: Section[] = [
     heading: 'What we record',
     paragraphs: [
       'For every monitored endpoint, Hosannaith keeps an append-only history of its own observations: the time of each check, the HTTP status, whether payment was correctly required, latency, and similar response metadata. This history is the basis of a score and is kept indefinitely because it cannot be backfilled. It records how an endpoint responded, not the contents it serves.',
-      'For a paid request, the service records a minimal audit line — the settlement receipt, or the quote it offered — with no payment payloads and no request query strings. Hosannaith requires no account and collects no personal information beyond what an x402 payment itself carries on-chain.',
+      'For a paid request, the service records the time, the endpoint asked about (without its query string), and the settlement receipt: paying address, transaction, and network. It does not record payment payloads, query strings, or request and response bodies. Which endpoint a paying address checked is kept by the service and is not on-chain.',
+      'Separately, the web server keeps an ordinary access log, which includes callers’ network addresses, for about two weeks before it is rotated away. Hosannaith requires no account and asks for no personal information beyond what an x402 payment itself carries.',
     ],
   },
   {

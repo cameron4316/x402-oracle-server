@@ -16,9 +16,13 @@ test('the terms page states its version, the key honest points, and loads nothin
   assert.match(html, /you accept the version in force at the time of use/);
   // A real refund route, not just "not refundable".
   assert.match(html, /refunded to the paying address/);
-  // A what-we-record section, honest about the audit line.
+  // A what-we-record section, honest about the full audit line (second review):
   assert.match(html, /What we record/);
-  assert.match(html, /no payment payloads and no request query strings/);
+  assert.match(html, /the endpoint asked about \(without its query string\)/);
+  assert.match(html, /paying address, transaction, and network/);
+  assert.match(html, /not on-chain/); // which endpoint an address checked is kept by the service
+  assert.match(html, /access log, which includes callers’ network addresses, for about two weeks/);
+  assert.match(html, /does not record payment payloads, query strings/);
   // Acceptable use must not forbid the product itself: checking a public endpoint you do not own.
   assert.match(html, /publicly offered for use/);
   assert.doesNotMatch(html, /probe endpoints you are not authorised to test/);

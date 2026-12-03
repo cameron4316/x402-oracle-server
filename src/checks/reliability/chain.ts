@@ -64,9 +64,17 @@ export function nextLink(head: ChainHead, body: unknown): ChainLink {
 const isLink = (v: unknown): v is ChainLink =>
   !!v && typeof v === 'object' && typeof (v as ChainLink).seq === 'number' && typeof (v as ChainLink).prev === 'string' && typeof (v as ChainLink).hash === 'string';
 
+/** The category of a break, stable enough to sign (unlike the human `reason` text). */
+export type ChainBreakKind =
+  | 'unchained' // a record with no chain link appeared after the chain began
+  | 'hash-mismatch' // a record's body does not match its own hash
+  | 'seq-gap' // seq did not increase by one, prev did not match, or the chain did not begin at genesis
+  | 'malformed-link'; // the chain field is present but not a well-formed link
+
 /** One place the chain did not hold, by record index (0-based over the records fed to the verifier). */
 export interface ChainBreak {
   at: number;
+  kind: ChainBreakKind;
   reason: string;
   afterSeq: number | null; // the last verified seq before this break (the head the chain continued from), or null
 }
@@ -112,17 +120,22 @@ export class ChainVerifier {
     this.requireGenesis = from === null; // only the very first link of a fresh chain must be genesis
   }
 
+  /** How many breaks so far. Lets a streaming caller map each new break to the line it just fed. */
+  get breakCount(): number {
+    return this.breaks.length;
+  }
+
   push(record: Observation): void {
     this.index++;
     const i = this.index;
     const link = record.chain;
     if (!this.started) {
       if (link === undefined) return; // pre-chain prefix, or waiting to resync after a break
-      if (!isLink(link)) return this.breakAt_(i, 'malformed link where a chain segment should begin', record);
+      if (!isLink(link)) return this.breakAt_(i, 'malformed-link', 'malformed link where a chain segment should begin', record);
       if (this.requireGenesis) {
-        if (link.seq !== 0 || link.prev !== GENESIS_PREV) return this.breakAt_(i, 'chain does not begin at genesis', record);
+        if (link.seq !== 0 || link.prev !== GENESIS_PREV) return this.breakAt_(i, 'seq-gap', 'chain does not begin at genesis', record);
         // Genesis link's own hash (prev is fixed): this IS its self-consistency check.
-        if (linkHash(GENESIS_PREV, 0, chainBody(record)) !== link.hash) return this.breakAt_(i, 'first link hash does not match', record, true);
+        if (linkHash(GENESIS_PREV, 0, chainBody(record)) !== link.hash) return this.breakAt_(i, 'hash-mismatch', 'first link hash does not match', record, true);
         this.requireGenesis = false;
         this.accept(link); // the genuine genesis link, fully verified → counted
         return;
@@ -132,13 +145,13 @@ export class ChainVerifier {
       this.resyncTo(i, record, false);
       return;
     }
-    if (link === undefined) return this.breakAt_(i, 'an unchained observation appears after the chain began', record);
-    if (!isLink(link)) return this.breakAt_(i, 'malformed link', record);
+    if (link === undefined) return this.breakAt_(i, 'unchained', 'an unchained observation appears after the chain began', record);
+    if (!isLink(link)) return this.breakAt_(i, 'malformed-link', 'malformed link', record);
     const head = this.head as { seq: number; hash: string };
-    if (link.seq !== head.seq + 1) return this.breakAt_(i, `seq ${link.seq}, expected ${head.seq + 1}`, record);
-    if (link.prev !== head.hash) return this.breakAt_(i, 'prev does not match the previous hash', record);
+    if (link.seq !== head.seq + 1) return this.breakAt_(i, 'seq-gap', `seq ${link.seq}, expected ${head.seq + 1}`, record);
+    if (link.prev !== head.hash) return this.breakAt_(i, 'seq-gap', 'prev does not match the previous hash', record);
     // prev == head.hash is confirmed here, so this hash check is also the record's self-consistency.
-    if (linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) return this.breakAt_(i, 'hash does not match the observation', record, true);
+    if (linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) return this.breakAt_(i, 'hash-mismatch', 'hash does not match the observation', record, true);
     this.accept(link);
   }
 
@@ -152,8 +165,8 @@ export class ChainVerifier {
   // Record a break, noting the head it was continuing from, then resync so the rest of the log is
   // still checked. `selfHashChecked` is true when the caller already recomputed this record's own
   // hash (the genesis and the prev==head hash checks), so resyncTo does not repeat it.
-  private breakAt_(at: number, reason: string, record: Observation, selfHashChecked = false): void {
-    this.breaks.push({ at, reason, afterSeq: this.head ? this.head.seq : null });
+  private breakAt_(at: number, kind: ChainBreakKind, reason: string, record: Observation, selfHashChecked = false): void {
+    this.breaks.push({ at, kind, reason, afterSeq: this.head ? this.head.seq : null });
     this.resyncTo(at, record, selfHashChecked);
   }
 
@@ -170,7 +183,7 @@ export class ChainVerifier {
       return;
     }
     if (!selfHashChecked && linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) {
-      this.breaks.push({ at, reason: 'the observation the chain resumes at does not match its own hash', afterSeq: this.head ? this.head.seq : null });
+      this.breaks.push({ at, kind: 'hash-mismatch', reason: 'the observation the chain resumes at does not match its own hash', afterSeq: this.head ? this.head.seq : null });
     }
     this.head = { seq: link.seq, hash: link.hash };
     this.started = true;

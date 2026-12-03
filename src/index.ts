@@ -28,7 +28,9 @@ import { isExactRoute } from './paid-route-guard.js';
 import { AuditLog } from './mcp-audit.js';
 import { describePaidCall, isPaidArea, type PaidCallRecord } from './paid-call-log.js';
 import { pinnedDispatcher } from './checks/reliability/pinned-fetch.js';
+import { CHAIN_DATED_ROUTE } from './checks/reliability/chain-digest.js';
 import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // --- x402 resource server wiring (mirrors the official Algorand tutorial) ---
@@ -310,6 +312,24 @@ app.get('/reports/:id{[a-z0-9-]+}', async (c) => {
   return c.body(page.html, page.status, page.headers);
 });
 
+// Signed daily digests of the observation chain head (free). Written by scripts/chain-digest.ts to
+// the digests directory next to the observation log; served here read-only. A digest lets anyone
+// record "at seq N the chain hash was H" and later confirm the history up to N was not rewritten.
+const CHAIN_DIGESTS_DIR = join(dirname(CONFIG.observationLog), 'chain-digests');
+async function serveDigest(c: Context, file: string) {
+  try {
+    const body = await readFile(join(CHAIN_DIGESTS_DIR, file), 'utf8');
+    return c.body(body, 200, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' });
+  } catch {
+    return problemResponse(c, 404, `No chain digest ${file}`);
+  }
+}
+app.get('/chain/latest.json', (c) => serveDigest(c, 'latest.json'));
+// The dated-digest route pattern (CHAIN_DATED_ROUTE) keeps the `.json` inside the regex group so it
+// actually matches; the pattern rules out any value but <YYYY-MM-DD>.json, so the param is safe to
+// use as a file name. Shared with its test so both exercise the exact same pattern.
+app.get(CHAIN_DATED_ROUTE, (c) => serveDigest(c, c.req.param('file')));
+
 // --- Machine-readable contract (free, unpaid): OpenAPI 3.1 + JSON Schemas of every response shape ---
 const openApiDoc = buildOpenApi(routes as unknown as Record<string, PaidRouteLike>, {
   maxBatchTargets: MAX_BATCH_TARGETS,
@@ -467,6 +487,8 @@ GET /reports/<id>.json          - signed, dated public reliability reports (free
 GET /reports/<id>               - the same report as a page for people; GET /reports lists them
 GET /status                     - service status page; GET /status.json for the machine-readable form
 GET /terms                      - service terms; GET /terms.txt for plain text
+GET /chain/latest.json          - latest signed digest of the tamper-evident observation history
+GET /chain/<YYYY-MM-DD>.json    - the signed chain digest for a given UTC day
 GET /openapi.json               - OpenAPI 3.1 description (paid terms in each operation's x-x402)
 GET /schema/check-result.json   - JSON Schema of a reliability result
 GET /schema/batch-result.json   - JSON Schema of a batch result

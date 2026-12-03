@@ -189,16 +189,49 @@ first; `--head` prints the current verified head).
 Be precise about what this does and does not show. On its own, a chain that checks out only proves
 the log is *internally* consistent — an attacker with write access could rewrite the whole log and
 recompute a fresh, equally consistent chain from genesis. What makes a rewrite detectable is an
-**externally held reference**: a signed digest of the head at a point in time
-(`scripts/chain-digest.ts`, a later change), so anyone can confirm the same seq still has the same
-hash. Even then, this proves only that the history was not rewritten *after* it was recorded; it
-does not prove a single server recorded the truth at the time. A second probe location and an
-on-chain anchor (both planned) are what strengthen that.
+**externally held reference**: a signed digest of the head at a point in time (the signed daily
+digest below), so anyone who recorded one can confirm the same seq still has the same hash. Even
+then, this proves only that the history was not rewritten *after* it was recorded; it does not prove
+a single server recorded the truth at the time. A second probe location and an on-chain anchor (both
+planned) are what strengthen that.
 
 Only the monitor's continuous observations are chained. A one-shot probe — a first-seen target
 scored live when someone pays to check it — is written to a separate `oneshot-observations.jsonl`
 and is deliberately not part of the chain, so the monitor stays the single writer of the chained
 log. Chaining is on by default; `CHAIN_OBSERVATIONS=0` turns it off.
+
+A **signed daily digest** commits to the chain head: `scripts/chain-digest.ts` signs the current
+`{ seq, hash }` — and a commitment to the unchained lines before the chain, so the pre-chain history
+is pinned too — with the oracle key, and the API serves it at `/chain/latest.json` and
+`/chain/<YYYY-MM-DD>.json`. Each day's dated digest is immutable: once written it is never
+overwritten. The digest also records how many breaks the chain had up to that head, so a single
+unavoidable break (the store writes one unchained line if a write cannot be chained, and an
+append-only log can never undo it) does not stop digests from being produced or checked: a later
+check confirms no *new* break appeared in the covered history.
+
+Check a digest against the log with `scripts/verify-chain.ts --digest <file>` (it verifies the
+signature against the published keys, the committed head against the chain, the prefix commitment
+against the pre-chain lines, and the break count). Checking needs the observation log itself, which
+is **not public** — the digest alone is not enough. To verify independently, a third party uses a
+copy of the log: the operator shares it (or a byte-for-byte copy) with an auditor on request. The
+digest is what lets them trust that copy is the real history; it is not a substitute for it.
+
+Who can check a digest, and what it is still worth trusting: anyone who **recorded a copy of a
+digest at the time** — a monitored operator, an auditor, the Foundation, or an agent that saved
+`/chain/latest.json` — can later confirm the oracle did not rewrite the history up to that seq.
+Their own saved copy is the reference; they do not have to trust the oracle's current word for it.
+What a self-held digest does *not* prove is *when* it was signed: the oracle alone could, in
+principle, produce a digest and backdate the file. Removing that last bit of trust needs an
+**independent witness to the digest's existence at a time** — publishing each digest's hash to a
+timestamping service such as [OpenTimestamps](https://opentimestamps.org/) (anchored in Bitcoin) or
+anchoring it on Algorand. Those are planned; until then, a third party's own recorded copy is the
+strongest check.
+
+These digests assume the observation log is a single, never-rotated, append-only file: the chain
+runs continuously and the prefix commitment hashes the lines before it. Rotating or splitting the
+log would break both. When the store moves to a rotated or multi-file layout (or SQLite/Postgres,
+as planned), the chain must continue across files — carrying the head from one into the next — and
+the prefix commitment must be redefined for that layout; neither is handled today.
 
 ---
 

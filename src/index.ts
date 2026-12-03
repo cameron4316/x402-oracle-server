@@ -21,6 +21,9 @@ import { attest, attestBatch } from './attest/sign.js';
 import { REPORT_ID_PATTERN } from './attest/report.js';
 import { securityTxt } from './security-txt.js';
 import { REPORT_PAGE_HEADERS, reportIndexPage, reportPage } from './report-page.js';
+import { buildStatus, latestObservationAt, loadIncidents, renderStatusPage, STATUS_PAGE_HEADERS } from './status-page.js';
+import { renderTermsPage, termsText, TERMS_PAGE_HEADERS } from './terms-page.js';
+import { reliabilityTargetRegistry } from './checks/reliability/index.js';
 import { isExactRoute } from './paid-route-guard.js';
 import { AuditLog } from './mcp-audit.js';
 import { describePaidCall, isPaidArea, type PaidCallRecord } from './paid-call-log.js';
@@ -254,6 +257,33 @@ app.get('/.well-known/security.txt', (c) =>
   c.body(securityTxt(), 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' }),
 );
 
+// Service status (free): live API health, how fresh the monitor's observations are, whether signing
+// is on, how many endpoints are watched, and any incidents recorded in public-status/incidents.json.
+// It reports current state honestly; it is not an uptime guarantee (see /terms).
+const INCIDENTS_FILE = fileURLToPath(new URL('../public-status/incidents.json', import.meta.url));
+async function collectStatus() {
+  const [latest, targets, incidents] = await Promise.all([
+    latestObservationAt(CONFIG.observationLog),
+    reliabilityTargetRegistry.list(),
+    loadIncidents(INCIDENTS_FILE),
+  ]);
+  return buildStatus({
+    now: Date.now(),
+    network: CONFIG.network,
+    apiUptimeSeconds: process.uptime(),
+    signingKid: signer?.kid ?? null,
+    targetsMonitored: targets.length,
+    latestObservationAt: latest,
+    incidents,
+  });
+}
+app.get('/status.json', async (c) => c.json(await collectStatus()));
+app.get('/status', async (c) => c.body(renderStatusPage(await collectStatus()), 200, STATUS_PAGE_HEADERS));
+
+// Service terms (free): HTML and plain text. See src/terms-page.ts.
+app.get('/terms', (c) => c.body(renderTermsPage(), 200, TERMS_PAGE_HEADERS));
+app.get('/terms.txt', (c) => c.body(termsText(), 200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' }));
+
 // Signed public reports (free): dated, citable snapshots committed to public-reports/ in the repo.
 // Read on each request, so publishing a new report needs no restart. The id pattern rules out paths.
 const PUBLIC_REPORTS_DIR = fileURLToPath(new URL('../public-reports/', import.meta.url));
@@ -435,6 +465,8 @@ GET /.well-known/hosannaith-keys.json - public keys for verifying signed results
 GET /.well-known/security.txt   - where to report a security issue (RFC 9116)
 GET /reports/<id>.json          - signed, dated public reliability reports (free)
 GET /reports/<id>               - the same report as a page for people; GET /reports lists them
+GET /status                     - service status page; GET /status.json for the machine-readable form
+GET /terms                      - service terms; GET /terms.txt for plain text
 GET /openapi.json               - OpenAPI 3.1 description (paid terms in each operation's x-x402)
 GET /schema/check-result.json   - JSON Schema of a reliability result
 GET /schema/batch-result.json   - JSON Schema of a batch result

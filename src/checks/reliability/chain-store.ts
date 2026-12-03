@@ -48,20 +48,33 @@ export async function latestChainHead(path: string, tailBytes = 1_048_576): Prom
   try {
     const { size } = await handle.stat();
     if (size === 0) return null;
-    const start = Math.max(0, size - tailBytes);
-    const { buffer, bytesRead } = await handle.read({ buffer: Buffer.alloc(size - start), position: start });
-    const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        const chain = (JSON.parse(line) as Observation).chain;
-        if (chain && typeof chain.seq === 'number' && typeof chain.hash === 'string') return { seq: chain.seq, hash: chain.hash };
-      } catch {
-        // a line the tail window cut in half, or a non-observation line: keep looking upward
+    // Scan backwards one tailBytes window at a time until a chained line is found or the file start
+    // is reached. The common case (a chained line in the last window) returns on the first read. The
+    // backward walk matters when the tail window holds only unchained lines — chaining was off for a
+    // stretch, or a long recovery failure wrote many unchained lines — so the real head is further
+    // back; without it the chain would wrongly restart at seq 0 and every later seq would repeat.
+    let end = size;
+    let carry = ''; // the partial first line of the later window, whose start is in this earlier one
+    while (end > 0) {
+      const start = Math.max(0, end - tailBytes);
+      const { buffer, bytesRead } = await handle.read({ buffer: Buffer.alloc(end - start), position: start });
+      const lines = (buffer.toString('utf8', 0, bytesRead) + carry).split('\n');
+      // When this window does not reach the file start, its first element may be a line split across
+      // the boundary; hold it for the next (earlier) read rather than scanning a fragment.
+      carry = start > 0 ? (lines.shift() ?? '') : '';
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const chain = (JSON.parse(line) as Observation).chain;
+          if (chain && typeof chain.seq === 'number' && typeof chain.hash === 'string') return { seq: chain.seq, hash: chain.hash };
+        } catch {
+          // a non-observation or unchained line: keep looking
+        }
       }
+      end = start;
     }
-    return null; // tail holds no chained line yet (first run after chaining is enabled)
+    return null; // no chained line anywhere yet (first run after chaining is enabled)
   } finally {
     await handle.close();
   }

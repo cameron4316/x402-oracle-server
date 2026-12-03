@@ -169,6 +169,21 @@ test('latestChainHead reads the last link from the tail, or null when there is n
   assert.equal(await latestChainHead(join(dir, 'missing.jsonl')), null);
 });
 
+test('latestChainHead scans back past a tail window that holds only unchained lines', async () => {
+  // The chain reached seq 4, then chaining was off (or recovery failed) for a stretch and many
+  // unchained lines were appended — more than one tail window's worth. The real head must still be
+  // found by reading backwards, not restarted at seq 0.
+  const dir = mkdtempSync(join(tmpdir(), 'chain-'));
+  const path = join(dir, 'c.jsonl');
+  const chain = chainOf(5); // seq 0..4
+  const noise: string[] = [];
+  for (let i = 0; i < 400; i++) noise.push(JSON.stringify(obs(1000 + i))); // unchained, well over a small window
+  writeFileSync(path, [...chain.map((o) => JSON.stringify(o)), ...noise].join('\n') + '\n');
+
+  const window = 500; // smaller than the trailing run of unchained lines
+  assert.deepEqual(await latestChainHead(path, window), { seq: 4, hash: chain[4].chain!.hash }, 'found the real head behind the unchained tail');
+});
+
 test('an observation is never lost when chaining fails: it is written unchained', async () => {
   // An inner store that rejects the chained write once, then accepts the unchained retry.
   let failedOnce = false;

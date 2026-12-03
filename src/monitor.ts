@@ -7,7 +7,7 @@ import { CONFIG } from './config.js';
 import { loadStates, saveStates } from './checks/reliability/target-lifecycle.js';
 import { startMonitor } from './checks/reliability/monitor.js';
 import { pinnedDispatcher } from './checks/reliability/pinned-fetch.js';
-import { reliabilityStore, reliabilityTargetRegistry } from './checks/reliability/index.js';
+import { reliabilityMonitorStore, reliabilityTargetRegistry } from './checks/reliability/index.js';
 
 console.log(
   `[monitor] starting — ${CONFIG.monitorTargets.length} configured target(s) plus any enrolled ` +
@@ -22,11 +22,13 @@ console.log(
   `[monitor] ${CONFIG.monitorConcurrency} host(s) at a time; an on-demand target that has not asked for payment in ` +
     `${CONFIG.monitorOnDemandGraceDays} day(s) is dropped (state in ${stateFile})`,
 );
+console.log(`[monitor] tamper-evident chaining ${CONFIG.chainObservations ? 'on' : 'off'}`);
 startMonitor({
   targets: () => reliabilityTargetRegistry.list(),
   intervalSeconds: CONFIG.monitorIntervalSeconds,
-  store: reliabilityStore,
+  store: reliabilityMonitorStore,
   concurrency: CONFIG.monitorConcurrency,
+  chainLogPath: CONFIG.chainObservations ? CONFIG.observationLog : null,
   lifecycle: {
     seeds: new Set(CONFIG.monitorTargets),
     graceDays: CONFIG.monitorOnDemandGraceDays,

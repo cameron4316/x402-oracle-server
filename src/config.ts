@@ -88,6 +88,9 @@ export const CONFIG = {
   // A target added by a paid call is dropped if it has not asked for payment for this many days
   // (checks/reliability/target-lifecycle.ts). 0 turns that off.
   monitorOnDemandGraceDays: Number(process.env.MONITOR_ONDEMAND_GRACE_DAYS ?? 14),
+  // Write observations tamper-evidently (checks/reliability/chain.ts). On by default; set 0 to turn
+  // it off (then observations are written exactly as before). Only the monitor uses this.
+  chainObservations: (process.env.CHAIN_OBSERVATIONS ?? '1') !== '0',
   observationLog: process.env.OBSERVATION_LOG ?? './data/observations.jsonl',
   // Remote MCP audit log (src/mcp-audit.ts): one line per tool call, rotated to <file>.1 past the cap.
   mcpAuditLog: process.env.MCP_AUDIT_LOG ?? './data/mcp-audit.jsonl',

@@ -11,6 +11,8 @@ import type { Observation } from '../../src/checks/reliability/store.js';
 // data/ directory before we got a chance to redirect it).
 const tmpDir = mkdtempSync(join(tmpdir(), 'x402-oracle-test-'));
 const observationLog = join(tmpDir, 'observations.jsonl');
+// The API writes one-shot probes here, not into the monitor's chained log (ApiObservationStore).
+const oneshotLog = join(tmpDir, 'oneshot-observations.jsonl');
 const targetsFile = join(tmpDir, 'targets.json');
 
 process.env.NETWORK = 'testnet';
@@ -73,20 +75,31 @@ test('a never-before-seen target gets one live probe instead of a wasted "unknow
   assert.equal((result.detail as { observations: number }).observations, 1);
 });
 
-test('a one-shot probe is persisted and the target enrolled for continuous monitoring', async () => {
+test('a one-shot probe is persisted to the one-shot log, not the monitor log, and the target enrolled', async () => {
   const target = 'https://fresh.example/enroll-me';
   const fetchMock = mockFetch(402);
   await reliabilityCheck.run(target);
   fetchMock.restore();
 
-  const observedTargets = readFileSync(observationLog, 'utf8')
+  const oneshotTargets = readFileSync(oneshotLog, 'utf8')
     .split('\n')
     .filter(Boolean)
     .map((line) => (JSON.parse(line) as { target: string }).target);
   assert.ok(
-    observedTargets.some((t) => t === target),
-    'expected the probe to be appended to observation history',
+    oneshotTargets.some((t) => t === target),
+    'expected the one-shot probe to be appended to the one-shot log',
   );
+  // The monitor is the sole writer of the chained log: the API must never append there. Compare
+  // parsed per-line targets exactly (not a substring search of the raw file) so this is a precise
+  // membership test.
+  const monitorTargets = (() => {
+    try {
+      return readFileSync(observationLog, 'utf8').split('\n').filter(Boolean).map((line) => (JSON.parse(line) as { target: string }).target);
+    } catch {
+      return [];
+    }
+  })();
+  assert.ok(!monitorTargets.some((t) => t === target), 'the one-shot probe must not be written into the monitor log');
 
   const enrolled: string[] = JSON.parse(readFileSync(targetsFile, 'utf8'));
   assert.ok(
@@ -109,6 +122,35 @@ test('a target with existing history is scored from history, without another liv
   assert.ok(typeof result.score === 'number' && result.score >= 90);
 });
 
+test('observations planted in the one-shot side file do not change a score', async () => {
+  // Second review item 1: scoring must rest only on the chained history, never the one-shot log.
+  const target = 'https://sidefile.example/reliable';
+  seedHistory(target, 20); // a clean history → a high score
+
+  let fetchMock = mockFetch(402);
+  const before = await reliabilityCheck.run(target);
+  fetchMock.restore();
+  assert.equal(before.detail.confidence, 'history');
+  assert.ok(typeof before.score === 'number');
+  const beforeObs = (before.detail as { observations: number }).observations;
+
+  // Plant 40 "down" observations in the one-shot log for the same target. If scoring read this file
+  // the score would collapse; it must not — the one-shot log is a record, never a score input.
+  const now = Date.now();
+  const planted =
+    Array.from({ length: 40 }, (_, i) =>
+      JSON.stringify({ target, at: new Date(now - (40 - i) * 1000).toISOString(), reachable: false, httpStatus: null, demandedPayment: false, latencyMs: null }),
+    ).join('\n') + '\n';
+  writeFileSync(oneshotLog, planted, { flag: 'a' });
+
+  fetchMock = mockFetch(402);
+  const after = await reliabilityCheck.run(target);
+  fetchMock.restore();
+  assert.equal(after.detail.confidence, 'history');
+  assert.equal(after.score, before.score, 'the side file must not affect the score');
+  assert.equal((after.detail as { observations: number }).observations, beforeObs, 'nor the observation count');
+});
+
 test('a target with 50% downtime in its history is not marked as passing', async () => {
   const target = 'https://history.example/flaky';
   seedHistory(target, 5);
@@ -121,7 +163,10 @@ test('a target with 50% downtime in its history is not marked as passing', async
   assert.ok((result.score as number) < 90, 'a 50% downtime target should not pass');
 });
 
-test('re-querying a one-shot target later reads its new history instead of probing again', async () => {
+test('re-querying a fresh target is another one-shot until the monitor records it', async () => {
+  // Second review decision: the one-shot log is a record only, never read for scoring
+  // (ApiObservationStore reads the chained history alone). So a repeat query before the monitor's
+  // next round probes again — a fresh one-shot — rather than reading the earlier one-shot back.
   const target = 'https://fresh.example/repeat-query';
 
   const first = mockFetch(402);
@@ -132,10 +177,16 @@ test('re-querying a one-shot target later reads its new history instead of probi
   const second = mockFetch(402);
   const secondResult = await reliabilityCheck.run(target);
   second.restore();
+  assert.equal(second.callCount(), 1, 'no monitor history yet, so the second query is another one-shot');
+  assert.equal(secondResult.detail.confidence, 'one-shot');
 
-  assert.equal(second.callCount(), 0, 'the second query should read history, not probe again');
-  assert.equal(secondResult.detail.confidence, 'history');
-  assert.equal(secondResult.score, null, 'still below MIN_OBSERVATIONS, but now history-backed');
+  // Once the monitor has recorded the target in the chained history, scoring reads from it.
+  seedHistory(target, 10);
+  const third = mockFetch(402);
+  const thirdResult = await reliabilityCheck.run(target);
+  third.restore();
+  assert.equal(third.callCount(), 0, 'with monitor history, no live probe');
+  assert.equal(thirdResult.detail.confidence, 'history');
 });
 
 test('real check results (one-shot and history) match the published JSON Schema', async () => {
@@ -162,7 +213,7 @@ test('a disallowed target is refused: never probed, stored or enrolled', async (
   }
   fetchMock.restore();
   assert.equal(fetchMock.callCount(), 0, 'a refused target must never be fetched');
-  const observed = (() => { try { return readFileSync(observationLog, 'utf8'); } catch { return ''; } })();
+  const observed = [observationLog, oneshotLog].map((p) => { try { return readFileSync(p, 'utf8'); } catch { return ''; } }).join('\n');
   assert.ok(!observed.includes('169.254.169.254') && !observed.includes('localhost:4021'));
   const enrolled = (() => { try { return readFileSync(targetsFile, 'utf8'); } catch { return ''; } })();
   assert.ok(!enrolled.includes('169.254.169.254') && !enrolled.includes('localhost:4021'));
@@ -185,11 +236,16 @@ const readEnrolled = (): string[] => {
   }
 };
 const readObservedTargets = (): string[] => {
-  try {
-    return readFileSync(observationLog, 'utf8').split('\n').filter(Boolean).map((line) => (JSON.parse(line) as { target: string }).target);
-  } catch {
-    return [];
-  }
+  // "Observed" spans both the monitor's chained log and the API's one-shot log — the same two
+  // sources the paid check reads (ApiObservationStore).
+  const fromFile = (p: string): string[] => {
+    try {
+      return readFileSync(p, 'utf8').split('\n').filter(Boolean).map((line) => (JSON.parse(line) as { target: string }).target);
+    } catch {
+      return [];
+    }
+  };
+  return [...fromFile(observationLog), ...fromFile(oneshotLog)];
 };
 
 test('a new target that the probe refuses is rejected: nothing stored, nothing enrolled', async () => {

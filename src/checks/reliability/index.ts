@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 import type { Check, CheckResult, CheckRunOptions } from '../types.js';
-import { JsonlObservationStore } from './store.js';
+import { ApiObservationStore, JsonlObservationStore } from './store.js';
 import { summarize, statusFromScore } from './score.js';
 import { probe } from './monitor.js';
 import { TargetRegistry } from './targets.js';
@@ -9,8 +9,15 @@ import { assertTarget, TargetRejectedError } from './target-url.js';
 import { systemResolver } from './target-resolve.js';
 import { parseWindowHours } from './window.js';
 
-// Single shared store instance — the monitor writes to it, the paid check reads from it.
-const store = new JsonlObservationStore(CONFIG.observationLog);
+// The monitor's compounding observation log — the one the tamper-evident chain covers. The monitor
+// process is its sole writer; here it is read-only, exported as reliabilityMonitorStore for that
+// process to wrap with chaining.
+const historyStore = new JsonlObservationStore(CONFIG.observationLog);
+// The API's own one-shot probes (a first-seen target scored live at query time). Kept in a separate
+// file so the API never appends to the chained log and the chain stays single-writer.
+const oneShotStore = new JsonlObservationStore(join(dirname(CONFIG.observationLog), 'oneshot-observations.jsonl'));
+// The paid check reads both (history + one-shot) and writes only one-shot. See ApiObservationStore.
+const store = new ApiObservationStore(historyStore, oneShotStore);
 // File-backed registry so a target queried on-demand (below) gets picked up by the separate
 // monitor process too — see targets.ts for why this isn't just an in-memory list.
 const targetRegistry = new TargetRegistry(
@@ -78,4 +85,4 @@ export const reliabilityCheck: Check = {
   },
 };
 
-export { store as reliabilityStore, targetRegistry as reliabilityTargetRegistry };
+export { store as reliabilityStore, historyStore as reliabilityMonitorStore, targetRegistry as reliabilityTargetRegistry };

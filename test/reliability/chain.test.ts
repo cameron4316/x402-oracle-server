@@ -209,6 +209,30 @@ test('two separate breaks are both reported, and intact segments after them stil
   // Every untouched record after each break still verifies against the resync anchor.
   assert.equal(v.chained, 10); // 12 records, the 2 edited ones are anchors, not counted
   assert.equal(v.head!.seq, 11);
+  // Each break records the head it was continuing from (the last verified seq before it).
+  assert.equal(v.breaks[0].afterSeq, 2);
+  assert.equal(v.breaks[1].afterSeq, 7);
+});
+
+test('an edit to the record the chain resumes at after a break is reported', () => {
+  // A stray unchained line, then the record the chain resumes at has its body edited (link kept).
+  // The resync anchor's own hash is recomputed, so this edit — which the old verifier accepted
+  // silently as a new segment start — is now caught.
+  const a = chainOf(8);
+  a.splice(3, 0, obs(99)); // an unchained line at index 3
+  a[4] = { ...a[4], latencyMs: 4242 }; // edit the body of the record the chain resumes at
+  const va = verifyChain(a);
+  assert.equal(va.ok, false);
+  assert.ok(va.breaks.some((b) => /unchained observation/.test(b.reason)));
+  assert.ok(va.breaks.some((b) => /resumes at does not match its own hash/.test(b.reason)), 'the edit at the resync point is caught');
+
+  // A dropped record, then the next record (the resync anchor) is edited.
+  const b = chainOf(8);
+  b.splice(3, 1); // drop seq 3 → index 3 is now seq 4
+  b[3] = { ...b[3], latencyMs: 4242 }; // edit the resync anchor's body
+  const vb = verifyChain(b);
+  assert.equal(vb.ok, false);
+  assert.ok(vb.breaks.some((x) => /resumes at does not match its own hash/.test(x.reason)), 'an edit right after a dropped record is caught');
 });
 
 // --- a torn final line is healed so the next observation is not glued onto it ---
@@ -236,9 +260,9 @@ test('a torn last line (no trailing newline) is healed before the next append', 
   assert.equal(last.chain!.seq, 4, 'it continues from the last good head, not genesis');
 });
 
-// --- the paid store reads history + one-shot but writes only one-shot ---
+// --- the paid store scores from the chained history only; the one-shot log is write-only ---
 
-test('ApiObservationStore merges both sources on read, and writes only to the one-shot log', async () => {
+test('ApiObservationStore reads only the history, never the one-shot log, and writes only one-shot', async () => {
   const history = new ArrayStore();
   const oneShot = new ArrayStore();
   // Seed the history (as the monitor would) and the one-shot store (an earlier live probe).
@@ -249,9 +273,10 @@ test('ApiObservationStore merges both sources on read, and writes only to the on
   oneShot.readForTarget = async () => oneShot.written;
 
   const api = new ApiObservationStore(history, oneShot);
-  const merged = await api.readForTarget('t');
-  assert.equal(merged.length, 2);
-  assert.deepEqual(merged.map((o) => o.at), ['2026-12-02T12:00:00.000Z', '2026-12-02T12:01:00.000Z'], 'oldest first');
+  const read = await api.readForTarget('t');
+  // A score must rest only on protected history: the one-shot row is NOT included, however many
+  // rows the one-shot log holds.
+  assert.deepEqual(read.map((o) => o.at), ['2026-12-02T12:01:00.000Z'], 'history only, one-shot excluded');
 
   await api.append(obs(3));
   assert.equal(oneShot.written.length, 2, 'the append landed in the one-shot log');

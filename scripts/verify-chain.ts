@@ -73,6 +73,6 @@ if (v.ok) {
   process.exit(0);
 }
 console.error(`Chain BROKEN: ${v.breaks.length} break(s), ${v.chained} link(s) verified across the intact segments.`);
-for (const b of v.breaks) console.error(`  record ${b.at}: ${b.reason}`);
+for (const b of v.breaks) console.error(`  record ${b.at} (after seq ${b.afterSeq ?? 'none'}): ${b.reason}`);
 console.error(`Last verified link: ${v.head ? `seq ${v.head.seq}, hash ${v.head.hash}` : 'none'}.`);
 process.exit(1);

@@ -122,6 +122,35 @@ test('a target with existing history is scored from history, without another liv
   assert.ok(typeof result.score === 'number' && result.score >= 90);
 });
 
+test('observations planted in the one-shot side file do not change a score', async () => {
+  // Second review item 1: scoring must rest only on the chained history, never the one-shot log.
+  const target = 'https://sidefile.example/reliable';
+  seedHistory(target, 20); // a clean history → a high score
+
+  let fetchMock = mockFetch(402);
+  const before = await reliabilityCheck.run(target);
+  fetchMock.restore();
+  assert.equal(before.detail.confidence, 'history');
+  assert.ok(typeof before.score === 'number');
+  const beforeObs = (before.detail as { observations: number }).observations;
+
+  // Plant 40 "down" observations in the one-shot log for the same target. If scoring read this file
+  // the score would collapse; it must not — the one-shot log is a record, never a score input.
+  const now = Date.now();
+  const planted =
+    Array.from({ length: 40 }, (_, i) =>
+      JSON.stringify({ target, at: new Date(now - (40 - i) * 1000).toISOString(), reachable: false, httpStatus: null, demandedPayment: false, latencyMs: null }),
+    ).join('\n') + '\n';
+  writeFileSync(oneshotLog, planted, { flag: 'a' });
+
+  fetchMock = mockFetch(402);
+  const after = await reliabilityCheck.run(target);
+  fetchMock.restore();
+  assert.equal(after.detail.confidence, 'history');
+  assert.equal(after.score, before.score, 'the side file must not affect the score');
+  assert.equal((after.detail as { observations: number }).observations, beforeObs, 'nor the observation count');
+});
+
 test('a target with 50% downtime in its history is not marked as passing', async () => {
   const target = 'https://history.example/flaky';
   seedHistory(target, 5);

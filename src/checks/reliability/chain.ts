@@ -9,13 +9,16 @@
 //
 // Because each hash folds in the previous hash and the observation's own canonical bytes, changing
 // any past observation, reordering two, or dropping one changes that link's hash and therefore every
-// later link's hash. A digest that signs a link's { seq, hash } at a point in time (chain-digest,
-// a later change) then fixes the whole history up to that point: anyone can later walk the log and
-// confirm the same seq still has the same hash.
+// later link's hash.
 //
-// This proves the history was not rewritten AFTER it was recorded. It does not prove a single server
-// recorded the truth at the time; a second probe location and an on-chain anchor (both planned)
-// strengthen that. The verifier is honest about a break: it reports where and why.
+// Be precise about what this shows. On its own a chain that checks out is only INTERNALLY consistent:
+// whoever can write the log could rewrite it whole and recompute a fresh, equally consistent chain.
+// What makes a rewrite detectable is an externally held reference — a signed digest of a link's
+// { seq, hash } saved elsewhere at a point in time (chain-digest) — against which anyone can confirm
+// the same seq still has the same hash. Even then this only shows the history was not rewritten after
+// that digest; it does not prove a single server recorded the truth at the time (a second probe
+// location and an on-chain anchor, both planned, strengthen that). The verifier is honest about a
+// break: it reports where and why, and keeps going.
 import { createHash } from 'node:crypto';
 import { canonicalize } from '../../attest/jcs.js';
 import type { Observation } from './store.js';
@@ -65,6 +68,7 @@ const isLink = (v: unknown): v is ChainLink =>
 export interface ChainBreak {
   at: number;
   reason: string;
+  afterSeq: number | null; // the last verified seq before this break (the head the chain continued from), or null
 }
 
 export interface ChainVerdict {
@@ -117,10 +121,15 @@ export class ChainVerifier {
       if (!isLink(link)) return this.breakAt_(i, 'malformed link where a chain segment should begin', record);
       if (this.requireGenesis) {
         if (link.seq !== 0 || link.prev !== GENESIS_PREV) return this.breakAt_(i, 'chain does not begin at genesis', record);
-        if (linkHash(GENESIS_PREV, 0, chainBody(record)) !== link.hash) return this.breakAt_(i, 'first link hash does not match', record);
+        // Genesis link's own hash (prev is fixed): this IS its self-consistency check.
+        if (linkHash(GENESIS_PREV, 0, chainBody(record)) !== link.hash) return this.breakAt_(i, 'first link hash does not match', record, true);
+        this.requireGenesis = false;
+        this.accept(link); // the genuine genesis link, fully verified → counted
+        return;
       }
-      this.requireGenesis = false;
-      this.accept(link);
+      // A resync restart after an earlier break: adopt this link as a new segment anchor, checking
+      // its OWN hash, but do not count it.
+      this.resyncTo(i, record, false);
       return;
     }
     if (link === undefined) return this.breakAt_(i, 'an unchained observation appears after the chain began', record);
@@ -128,7 +137,8 @@ export class ChainVerifier {
     const head = this.head as { seq: number; hash: string };
     if (link.seq !== head.seq + 1) return this.breakAt_(i, `seq ${link.seq}, expected ${head.seq + 1}`, record);
     if (link.prev !== head.hash) return this.breakAt_(i, 'prev does not match the previous hash', record);
-    if (linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) return this.breakAt_(i, 'hash does not match the observation', record);
+    // prev == head.hash is confirmed here, so this hash check is also the record's self-consistency.
+    if (linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) return this.breakAt_(i, 'hash does not match the observation', record, true);
     this.accept(link);
   }
 
@@ -139,19 +149,31 @@ export class ChainVerifier {
     this.chained++;
   }
 
-  // Record a break, then resync so the rest of the log is still checked. If the offending record
-  // carries a usable link we adopt it as a new segment anchor (its own claimed seq/hash become the
-  // head, no genesis required); otherwise we wait for the next record that does.
-  private breakAt_(at: number, reason: string, record: Observation): void {
-    this.breaks.push({ at, reason });
+  // Record a break, noting the head it was continuing from, then resync so the rest of the log is
+  // still checked. `selfHashChecked` is true when the caller already recomputed this record's own
+  // hash (the genesis and the prev==head hash checks), so resyncTo does not repeat it.
+  private breakAt_(at: number, reason: string, record: Observation, selfHashChecked = false): void {
+    this.breaks.push({ at, reason, afterSeq: this.head ? this.head.seq : null });
+    this.resyncTo(at, record, selfHashChecked);
+  }
+
+  // Adopt `record`'s own link as the head of a new segment after a break. The link's seq/prev are its
+  // own (not the broken head's), so unless the caller already did it, recompute its hash from its own
+  // prev+seq+body and record a second break if that fails — this is what catches an edit to the very
+  // record the chain resumes at. A resync anchor is never counted in `chained`. With no usable link,
+  // wait for the next record that has one.
+  private resyncTo(at: number, record: Observation, selfHashChecked: boolean): void {
     this.requireGenesis = false;
     const link = record.chain;
-    if (isLink(link)) {
-      this.head = { seq: link.seq, hash: link.hash };
-      this.started = true;
-    } else {
+    if (!isLink(link)) {
       this.started = false;
+      return;
     }
+    if (!selfHashChecked && linkHash(link.prev, link.seq, chainBody(record)) !== link.hash) {
+      this.breaks.push({ at, reason: 'the observation the chain resumes at does not match its own hash', afterSeq: this.head ? this.head.seq : null });
+    }
+    this.head = { seq: link.seq, hash: link.hash };
+    this.started = true;
   }
 
   result(): ChainVerdict {

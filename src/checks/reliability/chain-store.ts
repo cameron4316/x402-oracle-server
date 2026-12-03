@@ -73,24 +73,31 @@ export async function latestChainHead(path: string, tailBytes = 1_048_576): Prom
  */
 export class ChainedObservationStore implements ObservationStore {
   private head: ChainHead = null;
+  private recovered = false; // has the head been read from the tail yet?
   private readonly ready: Promise<void>;
   private queue: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly inner: ObservationStore,
-    logPath: string,
+    private readonly logPath: string,
     private readonly onError: (message: string, err: unknown) => void = (m, e) => console.error(m, e),
   ) {
-    // Heal a torn final line, then recover the head from the log's tail. If this rejects, append()
-    // awaits it inside its own try and falls back to an unchained write, so recovery failure can
-    // never lose an observation.
+    // Heal a torn final line, then recover the head from the log's tail. Always resolves: a failure
+    // leaves `recovered` false and is retried on a later append, so one bad run does not write every
+    // observation of the process unchained.
     this.ready = (async () => {
-      await healTornTail(logPath);
-      this.head = await latestChainHead(logPath);
+      try {
+        await this.recoverHead();
+      } catch (err) {
+        this.onError('[chain] head recovery failed at startup; will retry on the next append:', err);
+      }
     })();
-    // Keep a standalone rejection from surfacing as an unhandledRejection before the first append or
-    // currentHead() attaches its own await; those awaits still see the rejection and handle it.
-    void this.ready.catch(() => {});
+  }
+
+  private async recoverHead(): Promise<void> {
+    await healTornTail(this.logPath);
+    this.head = await latestChainHead(this.logPath);
+    this.recovered = true;
   }
 
   /** The current head (after recovery). For digests and tests. */
@@ -102,15 +109,17 @@ export class ChainedObservationStore implements ObservationStore {
   append(obs: Observation): Promise<void> {
     const run = this.queue.then(async () => {
       try {
-        // Inside the try: if head recovery (this.ready) rejected, we still write the observation
-        // below rather than losing it.
         await this.ready;
+        // If startup recovery failed, try once more now (a transient read error may have cleared).
+        // On success the chain resumes from the real head instead of starting a fresh genesis.
+        if (!this.recovered) await this.recoverHead();
         const link = nextLink(this.head, chainBody(obs));
         await this.inner.append({ ...obs, chain: link });
         this.head = { seq: link.seq, hash: link.hash };
       } catch (err) {
         // Never drop an observation because chaining (or head recovery) failed. A plain line is a
         // chain break the verifier will report honestly, which is better than a missing observation.
+        // `recovered` stays false, so the next append retries recovery again.
         this.onError('[chain] could not chain an observation; writing it unchained:', err);
         try {
           await this.inner.append(obs);

@@ -21,8 +21,7 @@ import { join } from 'node:path';
 import { loadSigner } from '../src/attest/keyset.js';
 import { attest } from '../src/attest/sign.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, lineSha256 } from '../src/checks/reliability/chain-digest.js';
-import type { Observation } from '../src/checks/reliability/store.js';
+import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, CoveredNoiseCounter, lineSha256, parseLogLine } from '../src/checks/reliability/chain-digest.js';
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -41,21 +40,20 @@ if (!signer) {
 
 const verifier = new ChainVerifier();
 const prefix = new ChainPrefixHasher();
+const noise = new CoveredNoiseCounter();
 let coversUpTo: string | null = null;
 const lineAt = new Map<number, string>(); // raw line of each record that caused a break, by index
 let fed = 0;
 let capturedBreaks = 0;
 for await (const line of createInterface({ input: createReadStream(logPath, 'utf8'), crlfDelay: Infinity })) {
-  let record: Observation | null = null;
-  if (line.trim()) {
-    try {
-      record = JSON.parse(line) as Observation;
-    } catch {
-      record = null;
-    }
-  }
+  const blank = !line.trim();
+  const { record, isChained, isNonJson } = parseLogLine(line);
   // Commit to every raw line before the first chained record, so the unchained prefix is pinned too.
-  prefix.observe(line, !!record?.chain);
+  prefix.observe(line, isChained);
+  // Count non-JSON lines inside the covered range (signer: no head, so it counts to the last chained).
+  // A valid-but-falsy JSON line (0, false, "", null) carries no observation, so parseLogLine marks it
+  // non-JSON: it is counted here and skipped below, never left uncovered.
+  if (!blank) noise.observe(isChained, isNonJson);
   if (!record) continue;
   verifier.push(record);
   // Any break(s) this record just produced are at index `fed`; remember its raw line to fingerprint.
@@ -87,6 +85,7 @@ const body = buildChainDigestBody({
   prefix: prefix.result(),
   breaks: v.breaks.length,
   breaksSha256: breaksFingerprint(breakEntries),
+  noise: noise.result(),
 });
 const digest = attest(signer, body);
 const json = JSON.stringify(digest, null, 2);

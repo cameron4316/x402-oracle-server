@@ -16,9 +16,8 @@
 // history up to that seq was not rewritten after the digest was signed. Exit 1 if that check fails.
 import { createReadStream, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import type { Observation } from '../src/checks/reliability/store.js';
 import { ChainVerifier } from '../src/checks/reliability/chain.js';
-import { breaksFingerprint, ChainPrefixHasher, CoveredNoiseCounter, digestBreaks, digestHead, digestNoise, lineSha256, matchDigestBreaks, matchDigestHead, matchDigestNoise, matchDigestPrefix } from '../src/checks/reliability/chain-digest.js';
+import { breaksFingerprint, ChainPrefixHasher, CoveredNoiseCounter, digestBreaks, digestHead, digestNoise, lineSha256, matchDigestBreaks, matchDigestHead, matchDigestNoise, matchDigestPrefix, parseLogLine } from '../src/checks/reliability/chain-digest.js';
 import { loadKeyHistory, publishedKeySet } from '../src/attest/keyset.js';
 import { verifyAttestation } from '../src/attest/verify.js';
 
@@ -63,7 +62,7 @@ const verifier = new ChainVerifier();
 const prefix = new ChainPrefixHasher();
 const noise = new CoveredNoiseCounter();
 let lines = 0;
-let malformed = 0;
+let unusable = 0; // non-blank lines carrying no observation (invalid JSON, or valid-but-falsy JSON)
 let hashAtDigestSeq: string | undefined;
 let digestRecordIndex: number | null = null; // the verifier index of the record at the digest's seq
 let fed = 0; // records fed to the verifier; equals the index it assigns each break
@@ -71,20 +70,15 @@ const lineAt = new Map<number, string>(); // raw line of each record that caused
 let capturedBreaks = 0;
 for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
   const blank = !line.trim();
-  let record: Observation | null = null;
+  const { record, isChained, isNonJson } = parseLogLine(line);
   if (!blank) {
     lines++;
-    try {
-      record = JSON.parse(line) as Observation;
-    } catch {
-      malformed++;
-      record = null; // a malformed JSON line is not a chain record; the verifier is not fed it
-    }
+    if (isNonJson) unusable++; // invalid JSON, or valid-but-falsy JSON (0, false, "", null): no record
   }
   // Recompute the prefix commitment the same way the signer did.
-  prefix.observe(line, !!record?.chain);
+  prefix.observe(line, isChained);
   // Count non-JSON lines in the covered range, stopping at the digest's head record (same as signer).
-  if (!blank) noise.observe(!!record?.chain, record === null, digestSeq !== null && !!record?.chain && record.chain!.seq === digestSeq);
+  if (!blank) noise.observe(isChained, isNonJson, digestSeq !== null && isChained && record?.chain?.seq === digestSeq);
   if (!record) continue;
   verifier.push(record);
   while (capturedBreaks < verifier.breakCount) {
@@ -110,7 +104,7 @@ if (headOnly) {
   process.exit(1);
 }
 
-if (malformed > 0) console.warn(`note: ${malformed} line(s) were not valid JSON and were skipped.`);
+if (unusable > 0) console.warn(`note: ${unusable} line(s) carried no observation and were skipped.`);
 if (v.chained === 0 && !digest) {
   console.log(`No chained observations in ${logPath} (${lines} line(s)). The chain begins once the monitor runs with chaining on.`);
   process.exit(0);

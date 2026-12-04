@@ -11,6 +11,7 @@
 // Signing (scripts/chain-digest.ts) reuses attest(); verifying a signature reuses verifyAttestation.
 import { createHash } from 'node:crypto';
 import { CHAIN_VERSION, type ChainBreakKind } from './chain.js';
+import type { Observation } from './store.js';
 
 const sha256hex = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
 
@@ -102,6 +103,27 @@ export function buildChainDigestBody(input: {
     breaks_sha256: input.breaksSha256,
     noise_before_head: input.noise,
   };
+}
+
+/**
+ * Parse one raw, non-blank log line the way the digest signer and verifier must classify it the same
+ * way. `record` is the parsed observation, or null when the line carries none — either it is not valid
+ * JSON, or it is valid but FALSY JSON (`0`, `false`, `""`, `null`), which holds no observation. `isNonJson`
+ * marks a line that yields no record, so it is counted as noise rather than slipping past both sides:
+ * without folding falsy JSON in here, such a line is skipped by the verifier (`if (!record)`) and also
+ * missed by a `record === null` noise test, covered by nothing. `isChained` is true only for a parsed
+ * chained observation. A TRUTHY non-observation (e.g. `42`) keeps `record` truthy and is still fed to the
+ * verifier, where it surfaces as a break — that is intentional and unchanged.
+ */
+export function parseLogLine(rawLine: string): { record: Observation | null; isChained: boolean; isNonJson: boolean } {
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(rawLine);
+  } catch {
+    parsed = null;
+  }
+  const record = (parsed ? parsed : null) as Observation | null;
+  return { record, isChained: !!record?.chain, isNonJson: !record };
 }
 
 /**

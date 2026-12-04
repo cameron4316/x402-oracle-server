@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, CHAIN_DIGEST_TYPE, CoveredNoiseCounter, digestBreaks, digestBreaksSha256, digestHead, digestNoise, digestPrefix, matchDigestBreaks, matchDigestHead, matchDigestNoise, matchDigestPrefix } from '../../src/checks/reliability/chain-digest.js';
+import { breaksFingerprint, buildChainDigestBody, ChainPrefixHasher, CHAIN_DIGEST_TYPE, CoveredNoiseCounter, digestBreaks, digestBreaksSha256, digestHead, digestNoise, digestPrefix, matchDigestBreaks, matchDigestHead, matchDigestNoise, matchDigestPrefix, parseLogLine } from '../../src/checks/reliability/chain-digest.js';
 import { CHAIN_VERSION } from '../../src/checks/reliability/chain.js';
 import { attest, createSigner } from '../../src/attest/sign.js';
 import { publicJwk, thumbprint } from '../../src/attest/keys.js';
@@ -26,6 +26,42 @@ test('the digest body carries the head, the version, the counts, and the prefix 
   assert.equal(body.breaks_before_head, 0);
   assert.equal(body.breaks_sha256, NO_BREAKS);
   assert.equal(body.noise_before_head, 0);
+});
+
+test('parseLogLine classifies every non-blank line so none slips past both the verifier and the noise count', () => {
+  // A chained observation: a record, chained, not noise.
+  const chained = parseLogLine('{"chain":{"seq":0,"hash":"h"},"at":"2026-01-01T00:00:00.000Z"}');
+  assert.ok(chained.record);
+  assert.equal(chained.isChained, true);
+  assert.equal(chained.isNonJson, false);
+
+  // A valid unchained observation: a record, not chained, not noise (fed to the verifier, never scored).
+  const unchained = parseLogLine('{"at":"2026-01-01T00:00:00.000Z"}');
+  assert.ok(unchained.record);
+  assert.equal(unchained.isChained, false);
+  assert.equal(unchained.isNonJson, false);
+
+  // Not valid JSON: no record (verifier skips it), counted as noise.
+  const garbage = parseLogLine('{not json');
+  assert.equal(garbage.record, null);
+  assert.equal(garbage.isChained, false);
+  assert.equal(garbage.isNonJson, true);
+
+  // The gap this fix closes: valid-but-FALSY JSON carries no observation. Each must be no record (so the
+  // verifier skips it) AND non-JSON (so it is counted as noise) — never neither, which left it uncovered.
+  for (const falsy of ['0', 'false', '""', 'null']) {
+    const r = parseLogLine(falsy);
+    assert.equal(r.record, null, `${falsy}: no record`);
+    assert.equal(r.isChained, false, `${falsy}: not chained`);
+    assert.equal(r.isNonJson, true, `${falsy}: counted as noise`);
+  }
+
+  // A TRUTHY non-observation (e.g. 42) stays a record and is fed to the verifier, where it surfaces as a
+  // break — intentionally NOT reclassified as noise, so this behaviour is unchanged.
+  const number = parseLogLine('42');
+  assert.ok(number.record);
+  assert.equal(number.isChained, false);
+  assert.equal(number.isNonJson, false);
 });
 
 test('CoveredNoiseCounter counts only non-JSON lines strictly inside the covered range', () => {

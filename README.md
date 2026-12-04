@@ -212,8 +212,10 @@ check confirms no *new* break appeared in the covered history.
 The digest also records the count of non-JSON lines in the covered range (between the first chained
 record and the head). Those lines are harmless — no reader treats a non-JSON line as an observation —
 but the chain skips them and the prefix does not cover them, so signing their count lets a check catch
-garbage inserted into or removed from the covered history. (A digest signed before this field existed
-is still accepted; that one check is just skipped.)
+garbage inserted into or removed from the covered history. Only the count is signed, not the lines
+themselves: swapping one such line for another of the same kind passes, and blank lines are not counted
+at all — neither can carry an observation, so neither changes the history the digest attests to. (A
+digest signed before this field existed is still accepted; that one check is just skipped.)
 
 Check a digest against the log with `scripts/verify-chain.ts --digest <file>` (it verifies the
 signature against the published keys, the committed head against the chain, the prefix commitment

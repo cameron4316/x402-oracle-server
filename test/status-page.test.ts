@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   buildStatus,
+  DIGEST_STALE_AFTER_MS,
+  latestDigestStatus,
   latestObservationAt,
   loadIncidents,
   MONITOR_STALE_AFTER_MS,
@@ -24,6 +26,7 @@ const base: StatusInput = {
   targetsMonitored: 83,
   latestObservationAt: new Date(now - 120_000).toISOString(),
   incidents: [],
+  digest: { signedAt: new Date(now - 3_600_000).toISOString(), headSeq: 248 }, // signed an hour ago
 };
 const tmp = () => join(mkdtempSync(join(tmpdir(), 'status-')), 'f');
 
@@ -56,6 +59,42 @@ test('signing off is degraded, not operational, and says why', () => {
   assert.match(s.degraded.join(' '), /unsigned/);
 });
 
+test('a fresh digest is reported and does not degrade; the fields are surfaced', () => {
+  const s = buildStatus(base);
+  assert.equal(s.digest.present, true);
+  assert.equal(s.digest.stale, false);
+  assert.equal(s.digest.headSeq, 248);
+  assert.equal(s.digest.ageSeconds, 3600);
+  assert.deepEqual(s.degraded, []);
+});
+
+test('a missing or stale digest degrades the status (when signing is on) and says which', () => {
+  // No digest produced yet.
+  const none = buildStatus({ ...base, digest: null });
+  assert.equal(none.digest.present, false);
+  assert.equal(none.digest.stale, true);
+  assert.equal(none.status, 'degraded');
+  assert.match(none.degraded.join(' '), /no signed chain digest/);
+
+  // A digest older than 48h.
+  const stale = buildStatus({ ...base, digest: { signedAt: new Date(now - DIGEST_STALE_AFTER_MS - 1000).toISOString(), headSeq: 248 } });
+  assert.equal(stale.digest.stale, true);
+  assert.equal(stale.status, 'degraded');
+  assert.match(stale.degraded.join(' '), /stale/);
+
+  // Exactly at the threshold is still fresh.
+  assert.equal(buildStatus({ ...base, digest: { signedAt: new Date(now - DIGEST_STALE_AFTER_MS).toISOString(), headSeq: 1 } }).digest.stale, false);
+});
+
+test('a missing digest is NOT a separate reason when signing is off (no double-degrade)', () => {
+  const s = buildStatus({ ...base, signingKid: null, digest: null });
+  assert.equal(s.status, 'degraded');
+  // Only the unsigned reason — the missing digest is expected when signing is off.
+  assert.match(s.degraded.join(' '), /unsigned/);
+  assert.doesNotMatch(s.degraded.join(' '), /chain digest/);
+  assert.equal(s.digest.stale, false); // staleness only applies when signing is on
+});
+
 test('the page renders the banner, counts, and incidents, and escapes incident text', () => {
   const s = buildStatus({
     ...base,
@@ -65,6 +104,8 @@ test('the page renders the banner, counts, and incidents, and escapes incident t
   assert.match(html, /Operational\. The API is up, the monitor is writing observations, and results are signed\./);
   assert.doesNotMatch(html, /All systems operational/);
   assert.match(html, /83/);
+  assert.match(html, /Signed digest/);
+  assert.match(html, /head seq 248/);
   assert.match(html, /HEAD bypass &lt;fixed&gt;/);
   assert.match(html, /A &amp; B/);
   assert.ok(html.includes('<meta name="robots" content="noindex">'));
@@ -88,6 +129,22 @@ test('signing off shows the degraded banner naming unsigned results', () => {
   const html = renderStatusPage(buildStatus({ ...base, signingKid: null }));
   assert.match(html, /Degraded\. The API is up, but/);
   assert.match(html, /results are being served unsigned/);
+});
+
+test('latestDigestStatus reads generated_at and head seq, and is null when missing or malformed', async () => {
+  const file = tmp();
+  writeFileSync(file, JSON.stringify({ type: 'hosannaith.observation-chain-digest', head: { seq: 248, hash: 'h' }, generated_at: '2026-12-03T04:00:00.000Z', signature: 'x' }));
+  assert.deepEqual(await latestDigestStatus(file), { signedAt: '2026-12-03T04:00:00.000Z', headSeq: 248 });
+
+  assert.equal(await latestDigestStatus(join(mkdtempSync(join(tmpdir(), 'status-')), 'missing.json')), null);
+
+  const bad = tmp();
+  writeFileSync(bad, '{ not json');
+  assert.equal(await latestDigestStatus(bad), null);
+
+  const partial = tmp();
+  writeFileSync(partial, JSON.stringify({ head: { seq: 1 } })); // no generated_at
+  assert.equal(await latestDigestStatus(partial), null);
 });
 
 test('latestObservationAt reads the last timestamp from the tail, even when the window cuts a line', async () => {

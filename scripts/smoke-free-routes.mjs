@@ -124,6 +124,7 @@ await check('GET /status.json -> live status, API up', async () => {
   expect(s.status === 'operational' || s.status === 'degraded', `status ${s.status}`);
   expect(Array.isArray(s.degraded), 'degraded not an array');
   expect(typeof s.monitor.targetsMonitored === 'number', 'targetsMonitored not a number');
+  expect(s.digest && typeof s.digest.present === 'boolean' && typeof s.digest.stale === 'boolean', 'digest section missing');
 });
 
 await check('GET /status -> a page with a locked-down CSP', async () => {

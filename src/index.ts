@@ -21,7 +21,7 @@ import { attest, attestBatch } from './attest/sign.js';
 import { REPORT_ID_PATTERN } from './attest/report.js';
 import { securityTxt } from './security-txt.js';
 import { REPORT_PAGE_HEADERS, reportIndexPage, reportPage } from './report-page.js';
-import { buildStatus, latestObservationAt, loadIncidents, renderStatusPage, STATUS_PAGE_HEADERS } from './status-page.js';
+import { buildStatus, latestDigestStatus, latestObservationAt, loadIncidents, renderStatusPage, STATUS_PAGE_HEADERS } from './status-page.js';
 import { renderTermsPage, termsText, TERMS_PAGE_HEADERS } from './terms-page.js';
 import { reliabilityTargetRegistry } from './checks/reliability/index.js';
 import { isExactRoute } from './paid-route-guard.js';
@@ -264,10 +264,11 @@ app.get('/.well-known/security.txt', (c) =>
 // It reports current state honestly; it is not an uptime guarantee (see /terms).
 const INCIDENTS_FILE = fileURLToPath(new URL('../public-status/incidents.json', import.meta.url));
 async function collectStatus() {
-  const [latest, targets, incidents] = await Promise.all([
+  const [latest, targets, incidents, digest] = await Promise.all([
     latestObservationAt(CONFIG.observationLog),
     reliabilityTargetRegistry.list(),
     loadIncidents(INCIDENTS_FILE),
+    latestDigestStatus(join(dirname(CONFIG.observationLog), 'chain-digests', 'latest.json')),
   ]);
   return buildStatus({
     now: Date.now(),
@@ -277,6 +278,7 @@ async function collectStatus() {
     targetsMonitored: targets.length,
     latestObservationAt: latest,
     incidents,
+    digest,
   });
 }
 app.get('/status.json', async (c) => c.json(await collectStatus()));

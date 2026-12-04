@@ -1,1 +1,8 @@
-[]
+[
+  {
+    "date": "2026-12-02",
+    "title": "Paid reliability check could be reached without payment",
+    "status": "resolved",
+    "summary": "A HEAD request to the paid route ran the check without payment. No scores, signed results, funds, or keys were exposed — a HEAD response has no body. Found and fixed on 2 December; endpoints that had been enrolled through it were removed. A notice will be linked here."
+  }
+]
